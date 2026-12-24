@@ -1,7 +1,7 @@
 <h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/images/header-dark.svg">
-    <img alt="karikari-tts: カリカリにチューニングした、日本語の音声合成。カリカリに焼けたベーコンと、「カリカリベーコン」と読み上げた声の波形" src=".github/images/header-light.svg" width="100%">
+    <img alt="karikari-tts: カリカリにチューニングした日本語音声合成。声のモデルは0.67 MBで、ブラウザでも動く" src=".github/images/header-light.svg" width="100%">
   </picture>
 </h1>
 
@@ -16,28 +16,28 @@
 
 *Japanese text-to-speech tuned to a crisp: a 0.67 MB voice model distilled from [chibi-tts](https://huggingface.co/simulacra-inc/chibi-tts), running on the CPU in the command line, Rust, browsers and Node.js.*
 
-日本語の文章を音声にします。もとの [chibi-tts](https://huggingface.co/simulacra-inc/chibi-tts) を先生役にして、11層を5層に減らし、重みを3値(1.58ビット)にしました。
+日本語の文章を音声に変換する、小さくて速い音声合成です。[chibi-tts](https://huggingface.co/simulacra-inc/chibi-tts) を教師モデルにして蒸留し、11層を5層に減らして、重みを3値(1.58ビット)にしました。
 
-- **小さい**: 声のモデルは0.67 MB。もとの4ビット版(3.10 MB)の約5分の1
-- **速い**: クラウドのCPUの1スレッドで、再生時間の113倍の速さ。Node.jsでも52倍
-- **手元で動く**: GPUもサーバーも要らず、文章を外に送らない
-- **使いやすい**: 少しずつ届く文章の読み上げと、単語の読みの登録(ブラウザとNode.js)に対応
+- 声のモデルは0.67 MBで、もとの4ビット版(3.10 MB)の約5分の1です。
+- クラウドのCPUの1スレッドで、リアルタイムの113倍の速さで合成します。Node.jsでも52倍です。
+- 手元のCPUだけで動きます。GPUもサーバーも不要で、入力した文章を外部に送信しません。
+- 少しずつ届く文章の読み上げに対応しています。ブラウザとNode.jsでは、単語の読みも登録できます。
 
-引き換えに、短い文では発音が崩れることがあります。もとの音に近い2.49 MBの声も入れてあり、差し替えられます。
+小さくした代わりに、短い文では発音が崩れることがあります。もとの音に近い2.49 MBの声のモデルも用意していて、差し替えて使えます。
 
-## どのくらい小さくて速いか
+## 容量と速度
 
-同じ文章(約128秒の音声)を、同じCPUの1スレッドで合成した結果です。
+同じ文章(音声にして約128秒)を、同じCPUの1スレッドで合成して比べました。速度はリアルタイム比です。
 
-| | 声のモデル | Node.js | ネイティブ |
+| | 声のモデルの容量 | 速度(Node.js) | 速度(ネイティブ) |
 |---|---:|---:|---:|
-| 本家 [chibi-runtime](https://github.com/simulacra-inc/chibi-runtime) 0.4.0 | 3.10 MB | 19倍速 | - |
-| [chibi-tts-rs](https://github.com/hirakawat-hmp/chibi-tts-rs)(もとの重みのまま) | 3.10 MB | 27倍速 | 63倍速 |
-| **karikari-tts** | **0.67 MB** | **52倍速** | **113倍速** |
+| 本家 [chibi-runtime](https://github.com/simulacra-inc/chibi-runtime) 0.4.0 | 3.10 MB | 19倍 | - |
+| [chibi-tts-rs](https://github.com/hirakawat-hmp/chibi-tts-rs)(もとの重みのまま) | 3.10 MB | 27倍 | 63倍 |
+| **karikari-tts** | **0.67 MB** | **52倍** | **113倍** |
 
-クラウドのIntel Xeon 2.10GHzで測りました(2026-12-24)。読みのモデルは、本家がchibi-yomi、下の2つがLexiBit-Yomi Fastです。chibi-yomiにそろえると、chibi-tts-rsは22倍速と56倍速、karikari-ttsは38倍速と91倍速です。作り方、音の違い、ほかの条件での速さは、[モデルの説明](docs/models.md) にあります。
+測定にはクラウドのIntel Xeon 2.10GHzを使いました(2026-12-24)。文章の読みを推定するモデルは、本家ではchibi-yomi、下の2つではLexiBit-Yomi Fastです。chibi-yomiにそろえると、chibi-tts-rsはNode.jsで22倍、ネイティブで56倍、karikari-ttsはNode.jsで38倍、ネイティブで91倍です。モデルの作り方、音の違い、ほかの条件での速度は [モデルの説明](docs/models.md) に載せています。
 
-## 使う
+## 使い方
 
 ### ブラウザとNode.js
 
@@ -46,20 +46,20 @@ import { KarikariTTS } from "karikari-runtime";
 
 const tts = await KarikariTTS.load({
   voice: "mio",
-  words: { "karikari-tts": "カリカリティーティーエス" }, // 単語の読みを決める
+  words: { "karikari-tts": "カリカリティーティーエス" }, // 単語の読みを登録する
 });
 const speech = await tts.speak("今日は雨が降っています。");
 speech.toWav(); // WAVファイルの中身(Uint8Array)
 
-// LLMの返答のように少しずつ届く文章を、届いたところから
+// LLMの返答のように少しずつ届く文章を、順に読み上げる
 for await (const speech of tts.stream(llm, { markdown: true })) play(speech);
 ```
 
-ブラウザが読み込むのは約3.5 MBです。npmには公開していません。作り方は [web/](web/) にあります。
+ブラウザが読み込むデータは約3.5 MBです。npmには公開していません。パッケージのビルド方法は [web/](web/) に載せています。
 
 ### コマンド
 
-Rust([rustup](https://rustup.rs/))が要ります。エンジンの [chibi-tts-rs](https://github.com/hirakawat-hmp/chibi-tts-rs) をサブモジュールにしているので、`--recursive` を付けて取得します。
+ビルドにはRust([rustup](https://rustup.rs/))が必要です。推論エンジンの [chibi-tts-rs](https://github.com/hirakawat-hmp/chibi-tts-rs) をサブモジュールにしているので、`--recursive` を付けて取得します。
 
 ```sh
 git clone --recursive https://github.com/hirakawat-hmp/karikari-tts && cd karikari-tts
@@ -68,7 +68,7 @@ cargo build --release                         # 初回は数分
 target/release/karikari-tts -v mio -o hello.wav "今日は雨が降っています。"
 ```
 
-声は `yamato` と `mio` です。ほかのオプションは `--help` で確認できます。
+声は `yamato` と `mio` の2種類です。ほかのオプションは `--help` で確認できます。
 
 ### Rust
 
@@ -80,43 +80,45 @@ karikari-tts = { git = "https://github.com/hirakawat-hmp/karikari-tts" }
 ```rust
 use karikari_tts::{Options, Reader};
 
-let engine = karikari_tts::engine(Reader::from_folder("models".as_ref(), "lexibit")?)?; // 声は組み込み済み
+let engine = karikari_tts::engine(Reader::from_folder("models".as_ref(), "lexibit")?)?; // 声のモデルは組み込み済み
 let samples = engine.speak("今日は雨が降っています。", &Options::default())?; // 24 kHz、f32
 ```
 
-少しずつ届く文章には `karikari_tts::Stream` を使います。x86-64では、[`.cargo/config.toml`](.cargo/config.toml) と同じ設定を自分のプロジェクトにも置くと速くなります。
+少しずつ届く文章を読み上げるには `karikari_tts::Stream` を使います。x86-64では、[`.cargo/config.toml`](.cargo/config.toml) と同じ設定を自分のプロジェクトにも置くと速くなります。
 
-## 対応する環境
+## 対応環境
 
-CIで、変更のたびに確かめています。
+次の環境でテストを実行しています。x86-64のLinuxとブラウザでは変更のたびに、すべての環境ではリリースの前に実行します。
 
-| 環境 | 確かめていること |
+| 環境 | テストの内容 |
 |---|---|
-| Linux(x86-64、arm64)、macOS(Apple Silicon、Intel)、Windows(x86-64) | 2つの声と2つの読みでの合成、ストリーム |
+| Linux(x86-64、arm64)、macOS(Apple Silicon、Intel)、Windows(x86-64) | 2種類の声のモデルと2種類の読みのモデルでの合成、ストリーム |
 | Node.js 22、26 | 読み上げ、ストリーム、単語の読みの登録 |
-| Chromium、Firefox、WebKit | ページを開いて音声ができること |
+| Chromium、Firefox、WebKit | ページを開いて音声を合成できること |
 
-スマートフォンの実機では確かめていません。
+スマートフォンの実機ではテストしていません。
 
-## 中身
+## 開発
 
-| フォルダ | 中身 |
+| フォルダ | 内容 |
 |---|---|
-| [`voice/`](voice/) | 声のモデル。[作り方と音の違い](docs/models.md) |
-| [`crates/karikari-tts/`](crates/karikari-tts/) | 声を組み込んだRustのライブラリとコマンド |
+| [`voice/`](voice/) | 声のモデル([作り方と音の違い](docs/models.md)) |
+| [`crates/karikari-tts/`](crates/karikari-tts/) | 声のモデルを組み込んだRustのライブラリとコマンド |
 | [`web/`](web/) | ブラウザとNode.js用のパッケージ |
 | [`training/`](training/) | 蒸留のコード(Python) |
 | [`chibi-tts-rs/`](https://github.com/hirakawat-hmp/chibi-tts-rs) | 推論エンジン(サブモジュール) |
 
-計算の中心は、もとの重みを動かすchibi-tts-rsと共通です。3値の重みを読む部分もそこにあります。
+推論の主な処理は、もとの重みを動かすchibi-tts-rsと共通です。3値の重みを読み込む処理もchibi-tts-rsにあります。
 
 ```sh
 cargo test -- --include-ignored
 cd web && npm run build && npm test
 ```
 
+リリースするときは、`crates/karikari-tts/Cargo.toml` と `web/package.json` のバージョンを上げてから、同じ番号のタグ(`v0.1.0` など)をpushします。すべての環境でテストとビルドが成功したときだけ、GitHubのReleasesに実行ファイル、npmパッケージ、声のモデルを公開します。タグをpushする前に確認するには、Actionsの「Release」を手動で実行します。
+
 ## ライセンス
 
-コードと、`voice/` の声のモデルはApache-2.0です([LICENSE](LICENSE)、[NOTICE](NOTICE))。声のモデルは、chibi-tts(Apache-2.0)の重みを変更したものです。個人による非公式の派生物で、Simulacraとは関係ありません。
+コードと、`voice/` にある声のモデルはApache-2.0です([LICENSE](LICENSE)、[NOTICE](NOTICE))。声のモデルは、chibi-tts(Apache-2.0)の重みを変更したものです。個人による非公式の派生物で、Simulacraとは関係ありません。
 
-読みのモデルはこのリポジトリに入れておらず、公開元から取得します。既定のLexiBit-Yomiの重みと辞書はCC BY-SA 4.0、chibi-yomiはApache-2.0です。
+読みのモデルはこのリポジトリに含まれていないので、公開元から取得します。既定のLexiBit-Yomiの重みと辞書はCC BY-SA 4.0、chibi-yomiはApache-2.0です。
