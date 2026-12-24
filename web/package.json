@@ -1,0 +1,26 @@
+{
+  "name": "karikari-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Japanese text to speech with a voice model of 0.67 MB, on the CPU, in browsers and Node.js",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hirakawat-hmp/karikari-tts.git",
+    "directory": "web"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./js/index.d.ts",
+      "node": "./js/node.js",
+      "default": "./js/browser.js"
+    }
+  },
+  "files": ["js", "runtime", "voice"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "scripts/build.sh",
+    "test": "node --test"
+  }
+}
