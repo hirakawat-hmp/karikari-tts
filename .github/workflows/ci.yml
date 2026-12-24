@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The engine's own tests run in chibi-tts-rs.
+  test:
+    name: test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86-64, os: ubuntu-latest }
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
+          - { name: macOS Apple Silicon, os: macos-latest }
+          - { name: macOS Intel, os: macos-15-intel }
+          - { name: Windows x86-64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v6
+        with:
+          path: models
+          key: models-${{ hashFiles('chibi-tts-rs/scripts/fetch-models.sh') }}
+          enableCrossOsArchive: true
+      - run: chibi-tts-rs/scripts/fetch-models.sh models
+      - if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked -- --include-ignored
+      - name: Speak with the command
+        run: cargo run --release --locked -- -v mio -o speech.wav "今日は朝から晴れているので、散歩に行きます。"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: speech (${{ matrix.name }})
+          path: speech.wav
+          if-no-files-found: error
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: chibi-tts-rs
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/cache@v6
+        with:
+          path: models
+          key: models-${{ hashFiles('chibi-tts-rs/scripts/fetch-models.sh') }}
+          enableCrossOsArchive: true
+      - run: ../chibi-tts-rs/scripts/fetch-models.sh ../models
+      - run: npm run build
+      - run: npm test
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm test
+      - run: npm install --no-save --no-package-lock --prefix ../chibi-tts-rs/web playwright@1.63.0
+      - run: npx --prefix ../chibi-tts-rs/web playwright install --with-deps chromium firefox webkit
+      - run: node ../chibi-tts-rs/web/scripts/browser.mjs chromium firefox webkit
+        env:
+          ROOT: file://${{ github.workspace }}/
+          PAGE: web/example/ web/js/browser.js KarikariTTS models/
+      - run: npm pack
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm package
+          path: web/*.tgz
+          if-no-files-found: error
+
+  training:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: training
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: training/requirements.txt
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -r requirements.txt
+      - run: python -m pytest

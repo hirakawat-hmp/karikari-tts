@@ -1,0 +1,3 @@
+chibi-yomi @ git+https://github.com/simulacra-inc/chibi-yomi@14a55e047fb4457ca527c20e04637280786b8268
+chibi-tts @ git+https://github.com/simulacra-inc/chibi-tts@3434ee5d6ce0ce844a524ae7e73387c321b34867
+pytest

@@ -1,0 +1,15 @@
+karikari-tts
+Copyright 2026 hirakawa
+
+The voice models in voice/ are derived from chibi-tts (https://huggingface.co/simulacra-inc/chibi-tts),
+licensed under the Apache License 2.0. docs/models.md tells how they were changed.
+
+The training code in training/ uses, and is partly derived from, the chibi-tts package
+(https://github.com/simulacra-inc/chibi-tts), licensed under the Apache License 2.0.
+
+The engine is chibi-tts-rs (https://github.com/hirakawat-hmp/chibi-tts-rs), licensed under the
+Apache License 2.0. Its NOTICE file names what it is derived from: chibi-runtime and the runtime
+of LexiBit-Yomi.
+
+No reading model is part of this repository. They are downloaded from their publishers: chibi-yomi
+(Apache License 2.0), and the weights and dictionary of LexiBit-Yomi (CC BY-SA 4.0).

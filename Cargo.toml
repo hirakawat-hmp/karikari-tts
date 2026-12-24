@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/*"]
+# A workspace of its own, whose crates are used from here by their paths.
+exclude = ["chibi-tts-rs"]
+resolver = "3"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = true
+codegen-units = 1
