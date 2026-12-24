@@ -88,7 +88,7 @@ let samples = engine.speak("今日は雨が降っています。", &Options::def
 
 ## 対応する環境
 
-CIで、変更のたびに確かめています。
+次の環境でテストを動かしています。変更のたびにx86-64のLinuxとブラウザで、リリースの前にはすべての環境で確かめます。
 
 | 環境 | 確かめていること |
 |---|---|
@@ -114,6 +114,8 @@ CIで、変更のたびに確かめています。
 cargo test -- --include-ignored
 cd web && npm run build && npm test
 ```
+
+リリースは、`crates/karikari-tts/Cargo.toml` と `web/package.json` のバージョンを上げてから、同じ番号のタグ(`v0.1.0` など)をpushして作ります。すべての環境でテストとビルドが通ったときだけ、GitHubのReleasesに実行ファイル、npmパッケージ、声のモデルが載ります。タグを打つ前に試すには、Actionsの「Release」を手動で実行します。
 
 ## ライセンス
 
