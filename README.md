@@ -25,6 +25,12 @@
 
 小さくした代わりに、短い文では発音が崩れることがあります。もとの音に近い2.49 MBの声のモデルも用意していて、差し替えて使えます。
 
+## 音声の例
+
+[![動画を再生する。「こんにちは。今日は朝から晴れているので、散歩に行きます。」を、もとのchibi-tts、karikari-ttsの順に読み、最後にyamatoが「カリカリに焼けたベーコンと、目玉焼きを食べました。」と話す](.github/images/speech.png)](https://cdn.jsdelivr.net/gh/hirakawat-hmp/karikari-tts@main/.github/images/speech.mp4)
+
+画像を押すと動画が開き、同じ文章をもとのchibi-ttsとkarikari-ttsで聞き比べられます。最後の文はkarikari-ttsの `yamato` の声です(16秒)。
+
 ## 容量と速度
 
 同じ文章(音声にして約128秒)を、同じCPUの1スレッドで合成して比べました。速度はリアルタイム比です。
@@ -115,7 +121,7 @@ cargo test -- --include-ignored
 cd web && npm run build && npm test
 ```
 
-リリースするときは、`crates/karikari-tts/Cargo.toml` と `web/package.json` のバージョンを上げてから、同じ番号のタグ(`v0.1.0` など)をpushします。すべての環境でテストとビルドが成功したときだけ、GitHubのReleasesに実行ファイル、npmパッケージ、声のモデルを公開します。タグをpushする前に確認するには、Actionsの「Release」を手動で実行します。
+リリースするときは、`crates/karikari-tts/Cargo.toml` と `web/package.json` のバージョンを上げてから、同じ番号のタグ(`v0.1.0` など)をpushします。すべての環境でテストとビルドが成功したときだけ、GitHubのReleasesに実行ファイル、npmパッケージ、声のモデルを公開します。リリースノートには、その場で測ったchibi-ttsとの容量と速度の比較も載せます。タグをpushする前に確認するには、Actionsの「Release」を手動で実行します。
 
 ## ライセンス
 

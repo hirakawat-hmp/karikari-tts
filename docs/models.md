@@ -59,6 +59,12 @@ SHA-256: `1c5c5d9a3e1cc24bad9c536c0fb1876d4dd74476adf9e559932c18f702abb8ab`
 
 読みをchibi-yomiにすると、5層はネイティブで91倍速、Node.jsで38倍速です。
 
+本家のchibi-runtimeとの比較は、次のコマンドで測れます。リリースのたびにGitHub Actionsでも測り、リリースノートに載せます。測定に使うマシンは毎回同じとは限らないので、リリースどうしの値は比べられません。
+
+```sh
+cd web && npm run build && npm install --no-save chibi-runtime@0.4.0 && node bench/compare.mjs
+```
+
 層を減らした途中のモデルとも比べました。こちらはIntel Xeon 2.20GHz(AVX2のみ)の値で、上の表とは比べられません(2026-12-24)。
 
 | | 容量 | 音声の合成だけ | 文章から音声まで(chibi-yomi) | 読み込み後のメモリ |
