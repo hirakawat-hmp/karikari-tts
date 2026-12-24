@@ -27,9 +27,9 @@
 
 ## 音声の例
 
-[![動画を再生する。「こんにちは。今日は朝から晴れているので、散歩に行きます。」を、もとのchibi-tts、karikari-ttsの順に読み、最後にyamatoが「カリカリに焼けたベーコンと、目玉焼きを食べました。」と話す](.github/images/speech.png)](.github/images/speech.mp4)
+[![動画を再生する。「こんにちは。今日は朝から晴れているので、散歩に行きます。」を、もとのchibi-tts、karikari-ttsの順に読み、最後にyamatoが「カリカリに焼けたベーコンと、目玉焼きを食べました。」と話す](.github/images/speech.png)](https://cdn.jsdelivr.net/gh/hirakawat-hmp/karikari-tts@main/.github/images/speech.mp4)
 
-画像を押すと動画のページが開き、同じ文章をもとのchibi-ttsとkarikari-ttsで聞き比べられます。最後の文はkarikari-ttsの `yamato` の声です(16秒)。
+画像を押すと動画が開き、同じ文章をもとのchibi-ttsとkarikari-ttsで聞き比べられます。最後の文はkarikari-ttsの `yamato` の声です(16秒)。
 
 ## 容量と速度
 
