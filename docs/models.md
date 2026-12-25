@@ -49,15 +49,15 @@ SHA-256: `1c5c5d9a3e1cc24bad9c536c0fb1876d4dd74476adf9e559932c18f702abb8ab`
 
 ## 速さ
 
-[chibi-tts-rsの比較](https://github.com/hirakawat-hmp/chibi-tts-rs/blob/main/docs/benchmark.md)と同じ14本の文章(約128秒の音声)を、同じCPU(Intel Xeon 2.10GHz、AVX-512 VNNIあり)の1スレッドで、文章から音声まで合成しました(2026-12-24)。読みはLexiBit-Yomi Fastです。
+[chibi-tts-rsの比較](https://github.com/hirakawat-hmp/chibi-tts-rs/blob/main/docs/benchmark.md)と同じ14本の文章(約128秒の音声)を、同じCPU(Intel Xeon 2.30GHz、AVX-512 VNNIあり)の1スレッドで、文章から音声まで合成しました(2026-12-25)。読みはLexiBit-Yomi Fastです。
 
 | | ネイティブ | Node.js 22 |
 |---|---:|---:|
-| 5層、1.58ビット(0.67 MB) | 113倍速 | 52倍速 |
-| 11層、3ビットと4ビット(2.49 MB) | 68倍速 | - |
-| 本家の4ビットの重みを同じエンジンで(3.10 MB) | 63倍速 | 27倍速 |
+| 5層、1.58ビット(0.67 MB) | 232倍速 | 76倍速 |
+| 11層、3ビットと4ビット(2.49 MB) | 143倍速 | - |
+| 本家の4ビットの重みを同じエンジンで(3.10 MB) | 143倍速 | 37倍速 |
 
-読みをchibi-yomiにすると、5層はネイティブで91倍速、Node.jsで38倍速です。
+読みをchibi-yomiにすると、5層はネイティブで195倍速、Node.jsで51倍速です。
 
 本家のchibi-runtimeとの比較は、次のコマンドで測れます。リリースのたびにGitHub Actionsでも測り、リリースノートに載せます。測定に使うマシンは毎回同じとは限らないので、リリースどうしの値は比べられません。
 

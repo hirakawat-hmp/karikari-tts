@@ -19,7 +19,7 @@
 日本語の文章を音声に変換する、小さくて速い音声合成です。[chibi-tts](https://huggingface.co/simulacra-inc/chibi-tts) を教師モデルにして蒸留し、11層を5層に減らして、重みを3値(1.58ビット)にしました。
 
 - 声のモデルは0.67 MBで、もとの4ビット版(3.10 MB)の約5分の1です。
-- クラウドのCPUの1スレッドで、リアルタイムの113倍の速さで合成します。Node.jsでも52倍です。
+- クラウドのCPUの1スレッドで、リアルタイムの232倍の速さで合成します。Node.jsでも76倍です。
 - 手元のCPUだけで動きます。GPUもサーバーも不要で、入力した文章を外部に送信しません。
 - 少しずつ届く文章の読み上げに対応しています。ブラウザとNode.jsでは、単語の読みも登録できます。
 
@@ -37,11 +37,11 @@
 
 | | 声のモデルの容量 | 速度(Node.js) | 速度(ネイティブ) |
 |---|---:|---:|---:|
-| 本家 [chibi-runtime](https://github.com/simulacra-inc/chibi-runtime) 0.4.0 | 3.10 MB | 19倍 | - |
-| [chibi-tts-rs](https://github.com/hirakawat-hmp/chibi-tts-rs)(もとの重みのまま) | 3.10 MB | 27倍 | 63倍 |
-| **karikari-tts** | **0.67 MB** | **52倍** | **113倍** |
+| 本家 [chibi-runtime](https://github.com/simulacra-inc/chibi-runtime) 0.4.0 | 3.10 MB | 27倍 | - |
+| [chibi-tts-rs](https://github.com/hirakawat-hmp/chibi-tts-rs)(もとの重みのまま) | 3.10 MB | 37倍 | 143倍 |
+| **karikari-tts** | **0.67 MB** | **76倍** | **232倍** |
 
-測定にはクラウドのIntel Xeon 2.10GHzを使いました(2026-12-24)。文章の読みを推定するモデルは、本家ではchibi-yomi、下の2つではLexiBit-Yomi Fastです。chibi-yomiにそろえると、chibi-tts-rsはNode.jsで22倍、ネイティブで56倍、karikari-ttsはNode.jsで38倍、ネイティブで91倍です。モデルの作り方、音の違い、ほかの条件での速度は [モデルの説明](docs/models.md) に載せています。
+測定にはクラウドのIntel Xeon 2.30GHzを使いました(2026-12-25)。文章の読みを推定するモデルは、本家ではchibi-yomi、下の2つではLexiBit-Yomi Fastです。chibi-yomiにそろえると、chibi-tts-rsはNode.jsで31倍、ネイティブで127倍、karikari-ttsはNode.jsで51倍、ネイティブで195倍です。モデルの作り方、音の違い、ほかの条件での速度は [モデルの説明](docs/models.md) に載せています。
 
 ## 使い方
 
