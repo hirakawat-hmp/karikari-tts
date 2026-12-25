@@ -121,7 +121,7 @@ cargo test -- --include-ignored
 cd web && npm run build && npm test
 ```
 
-リリースするときは、`crates/karikari-tts/Cargo.toml` と `web/package.json` のバージョンを上げてから、同じ番号のタグ(`v0.1.0` など)をpushします。すべての環境でテストとビルドが成功したときだけ、GitHubのReleasesに実行ファイル、npmパッケージ、声のモデルを公開します。リリースノートには、その場で測ったchibi-ttsとの容量と速度の比較も載せます。タグをpushする前に確認するには、Actionsの「Release」を手動で実行します。
+リリースするときは、`crates/karikari-tts/Cargo.toml` と `web/package.json` のバージョンを上げてから、Actionsの「Release」を `publish` を選んで実行するか、同じ番号のタグ(`v0.1.0` など)をpushします。すべての環境でテストとビルドが成功したときだけ、GitHubのReleasesに実行ファイル、npmパッケージ、声のモデルを公開します。リリースノートには、その場で測ったchibi-ttsとの容量と速度の比較も載せます。公開する前に確認するには、`publish` を選ばずに「Release」を実行します。
 
 ## ライセンス
 
