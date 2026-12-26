@@ -1,0 +1,17 @@
+# Architecture Decision Records (ADR)
+
+`karikari-tts` v2 の重要な設計判断・モデル選定・最適化手法はすべてこのディレクトリに記録します。
+
+## 一覧
+
+| ID | タイトル | 状態 |
+|---|---|---|
+| [0001](0001-architecture-and-size-budget.md) | 全体アーキテクチャ・総容量予算・モデル構造アブレーション計画 | Proposed |
+| [0002](0002-pure-rust-training-engine.md) | PyTorch フリーの純 Rust 1D 系列学習エンジン (`karikari-train`) | Proposed |
+| [0003](0003-blood-rust-relay-workflow.md) | Blood-Rust Relay によるクリーンルーム最適化とマルチエージェント検証 | Accepted |
+
+## 運用ルール
+
+- 新規 ADR は [`0000-template.md`](0000-template.md) をコピーして連番 (`0004-...md`) で作成する。
+- 状態は `Proposed` → `Accepted` → (`Superseded by NNNN` / `Deprecated`) で遷移させる。
+- 実験結果（アブレーション、ベンチマーク）が揃ったら該当 ADR に実測表を追記し、確定した方針を `Accepted` に更新する。

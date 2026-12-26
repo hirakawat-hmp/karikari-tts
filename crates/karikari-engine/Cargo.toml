@@ -1,0 +1,14 @@
+[package]
+name = "karikari-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency Rust/WASM TTS inference engine for karikari-tts"
+
+[dependencies]
+karikari-core = { path = "../karikari-core" }
+
+[lints]
+workspace = true

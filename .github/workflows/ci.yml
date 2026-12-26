@@ -1,18 +1,34 @@
 name: CI
 
-# The light tests. The other platforms are tested by release.yml, for a tag or by hand.
 on:
   push:
     branches: [main]
   pull_request:
 
-permissions:
-  contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    uses: ./.github/workflows/test.yml
+  rust:
+    name: Rust (fmt, clippy, test, wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.101.0
+        uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --workspace
+      - name: Check wasm32-unknown-unknown build
+        run: cargo check -p karikari-core -p karikari-engine --target wasm32-unknown-unknown
+      - name: Validate relay scripts
+        run: |
+          sh -n tools/relay/leg.sh
+          python3 -m py_compile tools/relay/compare.py

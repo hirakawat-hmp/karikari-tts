@@ -1,0 +1,11 @@
+[package]
+name = "karikari-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core types, 1.58-bit/4-bit quantization, and binary container format for karikari-tts"
+
+[lints]
+workspace = true

@@ -1,12 +1,36 @@
 [workspace]
-members = ["crates/*"]
-# A workspace of its own, whose crates are used from here by their paths.
-exclude = ["chibi-tts-rs"]
+members = [
+    "crates/karikari-core",
+    "crates/karikari-engine",
+    "crates/karikari-train",
+    "crates/karikari-cli",
+]
 resolver = "3"
 
+[workspace.package]
+version = "0.2.0-alpha.0"
+edition = "2024"
+rust-version = "1.101"
+license = "Apache-2.0"
+repository = "https://github.com/hirakawat-hmp/karikari-tts"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
 [profile.dev]
-opt-level = 2
+opt-level = 1
 
 [profile.release]
-lto = true
+opt-level = 3
+lto = "fat"
 codegen-units = 1
+panic = "abort"
+strip = "symbols"
+trim-paths = "all"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"

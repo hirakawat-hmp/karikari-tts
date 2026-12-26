@@ -1,15 +1,14 @@
 karikari-tts
-Copyright 2026 hirakawa
+Copyright 2026 hirakawa and contributors
 
-The voice models in voice/ are derived from chibi-tts (https://huggingface.co/simulacra-inc/chibi-tts),
-licensed under the Apache License 2.0. docs/models.md tells how they were changed.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
 
-The training code in training/ uses, and is partly derived from, the chibi-tts package
-(https://github.com/simulacra-inc/chibi-tts), licensed under the Apache License 2.0.
+This project is an independent, clean-slate Rust TTS engine and training stack.
+Acoustic parameter conventions and teacher distillation targets reference
+chibi-tts (https://github.com/simulacra-inc/chibi-tts, Apache-2.0) and are
+unofficial derivatives unaffiliated with Simulacra Inc.
 
-The engine is chibi-tts-rs (https://github.com/hirakawat-hmp/chibi-tts-rs), licensed under the
-Apache License 2.0. Its NOTICE file names what it is derived from: chibi-runtime and the runtime
-of LexiBit-Yomi.
-
-No reading model is part of this repository. They are downloaded from their publishers: chibi-yomi
-(Apache License 2.0), and the weights and dictionary of LexiBit-Yomi (CC BY-SA 4.0).
+Whenever model weights or datasets derived from external sources are distributed,
+their exact provenance and licenses must be recorded here and in the corresponding ADR.

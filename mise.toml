@@ -1,0 +1,8 @@
+[tools]
+rust = "1.101.0"
+
+# Blood is optional and only used during local blood-rust-relay prototyping legs.
+# Never add Blood as a build or runtime dependency of the main Rust workspace.
+# To install Blood via mise for relay work:
+#   mise install github:anomalyco/blood@0.0.23
+#   mise exec github:anomalyco/blood@0.0.23 -- blood --version
