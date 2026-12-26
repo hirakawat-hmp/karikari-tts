@@ -1,0 +1,19 @@
+[package]
+name = "karikari-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI and benchmark runner for karikari-tts"
+
+[[bin]]
+name = "karikari"
+path = "src/main.rs"
+
+[dependencies]
+karikari-core = { path = "../karikari-core" }
+karikari-engine = { path = "../karikari-engine" }
+
+[lints]
+workspace = true
