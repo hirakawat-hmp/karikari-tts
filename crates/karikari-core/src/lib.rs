@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod container;
+pub mod g2p;
 pub mod quant;
 
 /// Output audio sampling rate in Hz (matches chibi-tts / Source-Filter vocoder).
