@@ -4,6 +4,7 @@ extern crate alloc;
 
 pub mod bitlinear;
 pub mod fft;
+pub mod g2p;
 pub mod math;
 pub mod vocoder;
 pub mod wav;

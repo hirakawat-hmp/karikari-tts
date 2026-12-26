@@ -10,6 +10,7 @@
 | [0002](0002-pure-rust-training-engine.md) | PyTorch フリーの純 Rust 1D 系列学習エンジン (`karikari-train`) | Proposed |
 | [0003](0003-blood-rust-relay-workflow.md) | Blood-Rust Relay によるクリーンルーム最適化とマルチエージェント検証 | Accepted |
 | [0004](0004-acoustic-params-and-vocoder.md) | `chibi-tts` 互換 135 次元音響パラメータと純 Rust `no_std` Source-Filter ボコーダー | Accepted |
+| [0005](0005-japanese-g2p-architecture.md) | 超小型日本語 G2P（規則エンジン・ゼロコピー圧縮辞書 `KKGD`・1.58-bit 推定器） | Proposed |
 
 ## 運用ルール
 
