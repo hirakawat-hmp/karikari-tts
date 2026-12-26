@@ -8,6 +8,7 @@ version = "0.2.0-alpha.0"
 dependencies = [
  "karikari-core",
  "karikari-engine",
+ "karikari-train",
 ]
 
 [[package]]
