@@ -9,6 +9,7 @@
 | [0001](0001-architecture-and-size-budget.md) | 全体アーキテクチャ・総容量予算・モデル構造アブレーション計画 | Proposed |
 | [0002](0002-pure-rust-training-engine.md) | PyTorch フリーの純 Rust 1D 系列学習エンジン (`karikari-train`) | Proposed |
 | [0003](0003-blood-rust-relay-workflow.md) | Blood-Rust Relay によるクリーンルーム最適化とマルチエージェント検証 | Accepted |
+| [0004](0004-acoustic-params-and-vocoder.md) | `chibi-tts` 互換 135 次元音響パラメータと純 Rust `no_std` Source-Filter ボコーダー | Accepted |
 
 ## 運用ルール
 
