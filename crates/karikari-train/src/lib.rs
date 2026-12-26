@@ -2,6 +2,7 @@
 //!
 //! See `docs/adr/0002-pure-rust-training-engine.md` for architecture and gradient-check rules.
 
+pub mod ablation;
 pub mod conv;
 pub mod layers;
 pub mod loss;
@@ -10,3 +11,4 @@ pub mod parallel;
 pub mod rglru;
 pub mod safetensors;
 pub mod schedule;
+pub mod teacher;

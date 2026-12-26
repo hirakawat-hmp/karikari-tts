@@ -1,6 +1,6 @@
 # ADR-0001: 全体アーキテクチャ・総容量予算・モデル構造アブレーション計画
 
-- **Status**: Proposed
+- **Status**: Accepted（2026-12-27、[ADR-0006](0006-acoustic-architecture-ablation-results.md) のアブレーション実測により **Candidate B (Causal) `HybridConvRgLruBit158`** を採択）
 - **Date**: 2026-12-26
 - **Author**: Antigravity
 
@@ -18,7 +18,7 @@
 ### 1. 全体パイプラインとターゲット制約
 
 - **対象スコープ（Phase 1）**: 日本語（`yamato` / `mio`）、24 kHz モノラル出力。英語対応・モーラ単位調声は Phase 2 以降の拡張ポイントとして中間表現（音素・継続長・F0/韻律プラン）を分離しておく。
-- **音響パラメータ & ボコーダー**: `chibi-tts` 互換の 10 ms フレーム（`hop = 240` @ 24 kHz）・135 次元音響パラメータ＋学習パラメータ不要の **Source-Filter ボコーダー** を純 Rust (`no_std` + `alloc`) で実装する。
+- **音響パラメータ & ボコーダー**: `chibi-tts` 互換の 10.67 ms フレーム（`hop = 256` @ 24 kHz、[ADR-0004](0004-acoustic-params-and-vocoder.md)）・135 次元音響パラメータ＋学習パラメータ不要の **Source-Filter ボコーダー** を純 Rust (`no_std` + `alloc`) で実装する。
 - **コンテナ形式**: 独自バイナリコンテナ `.kkts` (`karikari-core::container`) に G2P + 音響モデルの全セクションを同梱し、実行時の外部依存・外部ダウンロードをゼロにする。
 - **ストリーミング互換性**: 音響モデルは局所受容野（または定数状態の因果/準因果リカレンス）を原則とし、将来フレーム単位の低遅延ストリーミング（TTFA ~80–100 ms）をそのまま実装できる構造にする。
 
@@ -53,6 +53,10 @@
 - **音響品質**: 教師モデル (float32 `chibi-tts`) との対数メルスペクトル歪み (dB)、F0 誤差 (cents)、有声/無声一致率、継続長 MAE、および実聴確認（短文・長文・疑問文）
 - **G2P 品質**: JSUT 等ベンチマークでの文単位読み正解率・句単位アクセント正解率
 - **速度**: 1 スレッド CPU（Apple Silicon / x86-64）および WASM SIMD の RTF と TTFA
+
+### 5. アブレーション確定結果（2026-12-27 / [ADR-0006](0006-acoustic-architecture-ablation-results.md)）
+
+Apple M5 Pro 上で `chibi-tts` 実教師キャッシュ（160 発話 / 52,537 フレーム）を用いた同一幅 (`iso-width`)・同一予算 (`iso-100k`) アブレーションを実施し、**Candidate B (Causal): `HybridConvRgLruBit158`**（`C128 H512 L6`, 非圧縮 **88.6 KB** / `I8` ヘッド時 **72.0 KB**, 1 スレッド RTF **0.0107**）を v2 音響モデルとして採択した。4-bit Looped CNN (Baseline C) 比でサイズ -26.5%（`I8` ヘッド時 -30.7%）かつ Causal LSD **-2.19 dB**、F0 RMSE **-104.0 cents** の大幅改善を実証している。詳細は [ADR-0006](0006-acoustic-architecture-ablation-results.md) を参照。
 
 ## Alternatives Considered
 
