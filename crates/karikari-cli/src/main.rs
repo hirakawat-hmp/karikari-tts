@@ -82,7 +82,7 @@ fn run_bench_bitlinear() -> ExitCode {
     let best_s = times[0];
     let median_s = times[times.len() / 2];
     println!(
-        "{{\"impl\": \"rust-baseline\", \"error\": {max_err:.3e}, \"best_s\": {best_s:.6}, \"median_s\": {median_s:.6}}}"
+        "{{\"impl\": \"rust-lut16\", \"error\": {max_err:.3e}, \"best_s\": {best_s:.6}, \"median_s\": {median_s:.6}}}"
     );
     ExitCode::SUCCESS
 }
