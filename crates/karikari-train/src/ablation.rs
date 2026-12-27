@@ -7,6 +7,7 @@
 //! 4. `HybridConvBiRgLruBit158` (Candidate B-Bi, alternating fwd/bwd): DWConv + alternating
 //!    forward/backward per-loop `RgLru` + 1.58-bit FFN (zero extra parameters vs causal).
 
+use std::path::Path;
 use std::time::Instant;
 
 use karikari_core::quant::{i4_byte_len, ternary5_byte_len};
@@ -1028,6 +1029,9 @@ pub struct AblationResult {
 }
 
 /// Trains a `StudentAcousticModel` using multi-core data-parallel AdamW + CosineLr and evaluates it.
+///
+/// With `checkpoint`, the state is saved there every 500 steps, and a run that finds a file of the
+/// same parameter count and number of steps goes on from it with the same result as without a stop.
 #[optimize(speed)]
 pub fn run_ablation_experiment(
     label: impl Into<String>,
@@ -1036,6 +1040,7 @@ pub fn run_ablation_experiment(
     eval_samples: &[AcousticSample],
     train_cfg: TrainConfig,
     loss_weights: &AcousticLossWeights,
+    checkpoint: Option<&Path>,
 ) -> (StudentAcousticModel, AblationResult) {
     let label = label.into();
     let mut model = StudentAcousticModel::new(model_cfg);
@@ -1079,6 +1084,13 @@ pub fn run_ablation_experiment(
     let mut shuffle_state = model_cfg.seed.wrapping_add(0xCAFE_BABE_1234_5678);
     let mut step_idx = 0usize;
     let mut running = 0.0f32;
+    let mut resume_at = 0usize;
+    if let Some(saved) = checkpoint.and_then(|path| std::fs::read(path).ok())
+        && let Some((step, loss)) = opt.restore(&mut params, &saved, total_steps)
+    {
+        (resume_at, running) = (step, loss);
+        println!("{label} | resumed at step {resume_at}/{total_steps}");
+    }
 
     let t_start = Instant::now();
     for _epoch in 0..train_cfg.epochs {
@@ -1091,6 +1103,10 @@ pub fn run_ablation_experiment(
         }
 
         for chunk in order.chunks(train_cfg.batch_size.max(1)) {
+            if step_idx < resume_at {
+                step_idx += 1;
+                continue;
+            }
             let mut batch: Vec<&AcousticSample> = Vec::with_capacity(chunk.len());
             for &idx in chunk {
                 batch.push(&train_samples[idx]);
@@ -1130,6 +1146,15 @@ pub fn run_ablation_experiment(
                     "{label} | step {step_idx}/{total_steps} | loss={running:.4} | {:.0}s",
                     t_start.elapsed().as_secs_f64()
                 );
+                if let Some(path) = checkpoint {
+                    let part = path.with_extension("part");
+                    let state = opt.snapshot(&params, running, total_steps);
+                    if let Err(e) =
+                        std::fs::write(&part, state).and_then(|()| std::fs::rename(&part, path))
+                    {
+                        eprintln!("{label} | could not save {}: {e}", path.display());
+                    }
+                }
             }
         }
     }
@@ -1327,8 +1352,15 @@ mod tests {
                 num_blocks: 2,
                 seed: 7,
             };
-            let (model, res) =
-                run_ablation_experiment(arch.name(), cfg, &samples, &samples, train_cfg, &loss_w);
+            let (model, res) = run_ablation_experiment(
+                arch.name(),
+                cfg,
+                &samples,
+                &samples,
+                train_cfg,
+                &loss_w,
+                None,
+            );
             assert!(
                 res.final_eval.overall.weighted_loss < res.initial_eval.weighted_loss * 0.6,
                 "{} failed to reduce loss: init={}, final={}",
