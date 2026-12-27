@@ -23,7 +23,7 @@
 | 部品 | 容量 | 状態 |
 |---|---:|---|
 | 声のモデル | 約80 KB | 教師データを増やして学習し直しています。構成と容量は変わることがあります（[ADR-0007](docs/adr/0007-kkts-bundle-and-e2e-engine-verification.md)） |
-| 読みの辞書 | 295 KB | 約6万語を収録しています |
+| 読みの辞書 | 295 KB | 約6万語を収録しています（[ADR-0009](docs/adr/0009-dictionary-lattice-g2p.md)） |
 | プログラム（WASM） | 約141 KB | ボコーダーと読みのルールを含みます |
 | 小さな読みモデル | 160 KB 以下の予定 | 計画中です。辞書にない言葉や、文脈で読みが変わる漢字を補います（[ADR-0005](docs/adr/0005-japanese-g2p-architecture.md)） |
 
