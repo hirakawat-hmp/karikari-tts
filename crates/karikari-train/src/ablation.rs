@@ -10,23 +10,21 @@
 use std::path::Path;
 use std::time::Instant;
 
-use karikari_core::quant::{i4_byte_len, ternary5_byte_len};
 use karikari_core::{ACOUSTIC_DIM, CEP_CAUSAL, HARMONIC_DIM, HOP_LENGTH, NOISE_CEP, SAMPLE_RATE};
 
-use crate::conv::{DepthwiseConv1d, Film, Silu};
-use crate::layers::{BitLinear, Embedding, Int4Linear, Linear, RmsNorm};
+use crate::layers::{Embedding, Linear};
 use crate::loss::{
     ANTI_CEP_END, AcousticLossWeights, CAUSAL_CEP_END, HARM_GAINS_END, LOG_F0_INDEX, NOISE_CEP_END,
     NOISE_GAINS_END, acoustic_loss,
 };
 use crate::optim::AdamW;
 use crate::parallel::{accumulate_sample_gradients, balance, default_num_threads};
-use crate::rglru::RgLru;
 use crate::safetensors::{TeacherCacheRecord, f16_to_f32, f32_to_f16};
 use crate::schedule::{CosineLr, clip_grad_norm};
 use crate::teacher::{
     CHIBI_QUESTION, CHIBI_STRESS_SIZE, CHIBI_VOCAB_SIZE, CHIBI_VOICES_DEFAULT, UtteranceCategory,
 };
+use crate::trunk::{Trunk, TrunkConfig};
 
 /// Student acoustic model architecture variant under test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +68,19 @@ pub struct StudentConfig {
     pub num_loops: usize,
     /// Sets of `DWConv + RmsNorm + FFN` weights. 1 shares them between all loops.
     pub num_blocks: usize,
+    /// Rounds after which the spacing of the convolutions (1, 2, 4, ...) starts over. 1 keeps them dense.
+    pub dilation_cycle: usize,
+    /// Layers over the tokens, before they are spread over the frames.
+    pub encoder: Option<EncoderConfig>,
     pub seed: u64,
+}
+
+/// The layers over the tokens. The channels, kernel and dilation are those of the frame layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderConfig {
+    pub hidden_dim: usize,
+    pub num_loops: usize,
+    pub num_blocks: usize,
 }
 
 /// Detailed parameter and byte-size breakdown for size-budget verification.
@@ -97,6 +107,11 @@ pub struct AcousticSample {
     pub num_frames: usize,
     pub token_ids: Vec<usize>,
     pub stress_ids: Vec<usize>,
+    /// The tokens themselves, with those that got no frames.
+    pub tokens: Vec<usize>,
+    pub token_stress: Vec<usize>,
+    /// The index in `tokens` that each frame belongs to.
+    pub owners: Vec<u32>,
     /// Flattened `[num_frames, 3]`: `[rel, 1 - rel, log1p(dur) / 4]`.
     pub pos_feats: Vec<f32>,
     /// Flattened `[num_frames, 135]` teacher acoustic targets in half precision, since a whole corpus
@@ -115,6 +130,7 @@ impl AcousticSample {
         let num_frames = rec.num_frames();
         let mut token_ids = Vec::with_capacity(num_frames);
         let mut stress_ids = Vec::with_capacity(num_frames);
+        let mut owners = Vec::with_capacity(num_frames);
         let mut pos_feats = Vec::with_capacity(num_frames * 3);
 
         for (i, &dur_u16) in rec.durations.iter().enumerate() {
@@ -130,6 +146,7 @@ impl AcousticSample {
                 let rel = (offset as f32 + 0.5) / dur_f;
                 token_ids.push(tid);
                 stress_ids.push(sid);
+                owners.push(i as u32);
                 pos_feats.push(rel);
                 pos_feats.push(1.0 - rel);
                 pos_feats.push(log_dur);
@@ -144,6 +161,9 @@ impl AcousticSample {
             num_frames,
             token_ids,
             stress_ids,
+            tokens: rec.token_ids.iter().map(|&t| t as usize).collect(),
+            token_stress: rec.stress.iter().map(|&s| s as usize).collect(),
+            owners,
             pos_feats,
             target_f16: rec.frames_135.iter().map(|&v| f32_to_f16(v)).collect(),
         }
@@ -168,107 +188,10 @@ impl AcousticSample {
     }
 }
 
-#[derive(Debug, Clone)]
-enum PointwiseLayer {
-    I4(Int4Linear),
-    Bit158(BitLinear),
-}
-
-impl PointwiseLayer {
-    fn new(is_i4: bool, in_dim: usize, out_dim: usize, seed: u64) -> Self {
-        if is_i4 {
-            Self::I4(Int4Linear::new(in_dim, out_dim, seed))
-        } else {
-            Self::Bit158(BitLinear::new(in_dim, out_dim, seed))
-        }
-    }
-
-    fn zero_grad(&mut self) {
-        match self {
-            Self::I4(l) => l.zero_grad(),
-            Self::Bit158(l) => l.zero_grad(),
-        }
-    }
-
-    fn param_count(&self) -> usize {
-        match self {
-            Self::I4(l) => l.shadow_weight.len(),
-            Self::Bit158(l) => l.shadow_weight.len(),
-        }
-    }
-
-    fn packed_bytes(&self) -> usize {
-        match self {
-            // I4 nibbles + F16 scale per row
-            Self::I4(l) => l.out_dim * i4_byte_len(l.in_dim) + l.out_dim * 2,
-            // Ternary5 bytes + F32 global scale
-            Self::Bit158(l) => l.out_dim * ternary5_byte_len(l.in_dim) + 4,
-        }
-    }
-
-    fn shadow_weight(&self) -> &[f32] {
-        match self {
-            Self::I4(l) => &l.shadow_weight,
-            Self::Bit158(l) => &l.shadow_weight,
-        }
-    }
-
-    fn shadow_weight_mut(&mut self) -> &mut [f32] {
-        match self {
-            Self::I4(l) => &mut l.shadow_weight,
-            Self::Bit158(l) => &mut l.shadow_weight,
-        }
-    }
-
-    fn grad_weight(&self) -> &[f32] {
-        match self {
-            Self::I4(l) => &l.grad_weight,
-            Self::Bit158(l) => &l.grad_weight,
-        }
-    }
-
-    fn forward(&mut self, x: &[f32], batch: usize, out: &mut [f32]) {
-        match self {
-            Self::I4(l) => l.forward(x, batch, out),
-            Self::Bit158(l) => l.forward(x, batch, out),
-        }
-    }
-
-    fn backward(&mut self, x: &[f32], grad_out: &[f32], batch: usize, grad_x: &mut [f32]) {
-        match self {
-            Self::I4(l) => l.backward(x, grad_out, batch, grad_x),
-            Self::Bit158(l) => l.backward(x, grad_out, batch, grad_x),
-        }
-    }
-
-    fn export_packed_into(&self, dst: &mut Vec<u8>) {
-        match self {
-            Self::I4(l) => {
-                let (packed, scales) = l.export_i4();
-                dst.extend_from_slice(&packed);
-                for s in scales {
-                    dst.extend_from_slice(&f32_to_f16(s).to_le_bytes());
-                }
-            }
-            Self::Bit158(l) => {
-                let (packed, scale) = l.export_ternary5();
-                dst.extend_from_slice(&packed);
-                dst.extend_from_slice(&scale.to_le_bytes());
-            }
-        }
-    }
-}
-
-/// One set of `DWConv + RmsNorm + FFN` weights.
-#[derive(Debug, Clone)]
-pub struct Block {
-    pub dw_conv: DepthwiseConv1d,
-    pub norm: RmsNorm,
-    pw_expand: PointwiseLayer,
-    pw_project: PointwiseLayer,
-}
-
 /// Unified student acoustic model supporting all four ADR-0001 candidates.
+///
+/// Without an encoder, each frame starts from the embedding of the token that it belongs to. With one,
+/// it starts from the encoder's output for that token, which has seen the tokens around it.
 #[derive(Debug, Clone)]
 pub struct StudentAcousticModel {
     pub config: StudentConfig,
@@ -276,82 +199,52 @@ pub struct StudentAcousticModel {
     pub stress_emb: Embedding,
     pub voice_emb: Embedding,
     pub frame_pos: Linear,
-    pub blocks: Vec<Block>,
-    pub rglrus: Vec<RgLru>,
-    pub films: Vec<Film>,
-    pub out_norm: RmsNorm,
+    pub encoder: Option<Trunk>,
+    pub trunk: Trunk,
     pub head: Linear,
-    // Forward caches for exact reverse-mode differentiation.
-    cached_seq_len: usize,
-    cached_h0: Vec<f32>,
-    step_inputs: Vec<Vec<f32>>,
-    dw_outs: Vec<Vec<f32>>,
-    rglru_outs: Vec<Vec<f32>>,
-    mix_outs: Vec<Vec<f32>>,
-    norm_outs: Vec<Vec<f32>>,
-    exp_outs: Vec<Vec<f32>>,
-    act_outs: Vec<Vec<f32>>,
-    proj_outs: Vec<Vec<f32>>,
-    cached_trunk_out: Vec<f32>,
-    cached_out_norm: Vec<f32>,
+    encoded: Vec<f32>,
+    trunk_out: Vec<f32>,
 }
-
-/// Packed `(bytes, scale)` for one 1.58-bit `Ternary5` matrix.
-pub(crate) type Ternary5Export = (Vec<u8>, f32);
-
-/// Exports `(pw_expand, pw_project)` packed `Ternary5` tensors.
-pub(crate) type PointwiseTernary5Pair = (Ternary5Export, Ternary5Export);
 
 impl StudentAcousticModel {
     #[optimize(size)]
     pub fn new(config: StudentConfig) -> Self {
         let c = config.channels;
-        let h = config.hidden_dim;
-        let l = config.num_loops;
         let s = config.seed;
-
-        let rglrus = if config.arch.has_rglru() {
-            (0..l).map(|i| RgLru::new(c, s.wrapping_add(100 + i as u64))).collect()
-        } else {
-            Vec::new()
+        let trunk = TrunkConfig {
+            channels: c,
+            hidden_dim: config.hidden_dim,
+            kernel_size: config.kernel_size,
+            num_loops: config.num_loops,
+            num_blocks: config.num_blocks,
+            dilation_cycle: config.dilation_cycle,
+            i4: config.arch.is_i4(),
+            rglru: config.arch.has_rglru(),
+            bidirectional: config.arch == ArchKind::HybridConvBiRgLruBit158,
+            seed: s,
         };
-        let films = (0..l).map(|_| Film::new(c)).collect();
-        assert!((1..=l).contains(&config.num_blocks), "num_blocks must be in 1..=num_loops");
-        let blocks = (0..config.num_blocks as u64)
-            .map(|b| {
-                let s = s.wrapping_add(b * 1000);
-                Block {
-                    dw_conv: DepthwiseConv1d::new(c, config.kernel_size, s.wrapping_add(5)),
-                    norm: RmsNorm::new(c, 1e-5),
-                    pw_expand: PointwiseLayer::new(config.arch.is_i4(), c, h, s.wrapping_add(6)),
-                    pw_project: PointwiseLayer::new(config.arch.is_i4(), h, c, s.wrapping_add(7)),
-                }
+        // The text is known before any frame, so the encoder may always look both ways.
+        let encoder = config.encoder.map(|e| {
+            Trunk::new(TrunkConfig {
+                hidden_dim: e.hidden_dim,
+                num_loops: e.num_loops,
+                num_blocks: e.num_blocks,
+                bidirectional: true,
+                seed: s.wrapping_add(500_000),
+                ..trunk
             })
-            .collect();
-
+        });
         Self {
             config,
             tok_emb: Embedding::new(CHIBI_VOCAB_SIZE, c, s.wrapping_add(1)),
             stress_emb: Embedding::new(CHIBI_STRESS_SIZE, c, s.wrapping_add(2)),
             voice_emb: Embedding::new(CHIBI_VOICES_DEFAULT, c, s.wrapping_add(3)),
             frame_pos: Linear::new(3, c, s.wrapping_add(4)),
-            blocks,
-            rglrus,
-            films,
-            out_norm: RmsNorm::new(c, 1e-5),
+            encoder,
+            trunk: Trunk::new(trunk),
             head: Linear::new(c, ACOUSTIC_DIM, s.wrapping_add(8)),
-            cached_seq_len: 0,
-            cached_h0: Vec::new(),
-            step_inputs: vec![Vec::new(); l],
-            dw_outs: vec![Vec::new(); l],
-            rglru_outs: vec![Vec::new(); l],
-            mix_outs: vec![Vec::new(); l],
-            norm_outs: vec![Vec::new(); l],
-            exp_outs: vec![Vec::new(); l],
-            act_outs: vec![Vec::new(); l],
-            proj_outs: vec![Vec::new(); l],
-            cached_trunk_out: Vec::new(),
-            cached_out_norm: Vec::new(),
+            encoded: Vec::new(),
+            trunk_out: Vec::new(),
         }
     }
 
@@ -360,43 +253,53 @@ impl StudentAcousticModel {
         self.stress_emb.zero_grad();
         self.voice_emb.zero_grad();
         self.frame_pos.zero_grad();
-        for b in &mut self.blocks {
-            b.dw_conv.zero_grad();
-            b.norm.zero_grad();
-            b.pw_expand.zero_grad();
-            b.pw_project.zero_grad();
-        }
-        for r in &mut self.rglrus {
-            r.zero_grad();
-        }
-        for f in &mut self.films {
-            f.zero_grad();
-        }
-        self.out_norm.zero_grad();
+        self.encoder.iter_mut().for_each(Trunk::zero_grad);
+        self.trunk.zero_grad();
         self.head.zero_grad();
+    }
+
+    /// Every weight. [`Self::weights_mut`] and [`Self::grads`] have the same order.
+    #[optimize(size)]
+    fn weights(&self) -> Vec<&[f32]> {
+        let mut out = vec![&self.tok_emb.weight[..], &self.stress_emb.weight];
+        out.extend([&self.voice_emb.weight[..], &self.frame_pos.weight, &self.frame_pos.bias]);
+        out.extend(self.encoder.iter().chain([&self.trunk]).flat_map(Trunk::weights));
+        out.extend([&self.head.weight[..], &self.head.bias]);
+        out
+    }
+
+    #[optimize(size)]
+    fn weights_mut(&mut self) -> Vec<&mut [f32]> {
+        let mut out = vec![&mut self.tok_emb.weight[..], &mut self.stress_emb.weight];
+        out.push(&mut self.voice_emb.weight);
+        out.extend([&mut self.frame_pos.weight[..], &mut self.frame_pos.bias]);
+        out.extend(self.encoder.iter_mut().chain([&mut self.trunk]).flat_map(Trunk::weights_mut));
+        out.extend([&mut self.head.weight[..], &mut self.head.bias]);
+        out
+    }
+
+    #[optimize(size)]
+    fn grads(&self) -> Vec<&[f32]> {
+        let mut out = vec![&self.tok_emb.grad_weight[..], &self.stress_emb.grad_weight];
+        out.push(&self.voice_emb.grad_weight);
+        out.extend([&self.frame_pos.grad_weight[..], &self.frame_pos.grad_bias]);
+        out.extend(self.encoder.iter().chain([&self.trunk]).flat_map(Trunk::grads));
+        out.extend([&self.head.grad_weight[..], &self.head.grad_bias]);
+        out
     }
 
     /// Computes exact parameter counts and packed `.kkts` byte sizes.
     #[optimize(size)]
     pub fn size_breakdown(&self) -> ModelSizeBreakdown {
-        let of_blocks = |count: fn(&Block) -> usize| self.blocks.iter().map(count).sum::<usize>();
-        let quantized_pw_params =
-            of_blocks(|b| b.pw_expand.param_count() + b.pw_project.param_count());
-        let rglru_params: usize = self.rglrus.iter().map(RgLru::param_count).sum();
-        let film_params: usize = self.films.iter().map(|f| f.gamma.len() + f.beta.len()).sum();
-        let f16_small_params = self.tok_emb.weight.len()
-            + self.stress_emb.weight.len()
-            + self.voice_emb.weight.len()
-            + self.frame_pos.weight.len()
-            + self.frame_pos.bias.len()
-            + of_blocks(|b| b.dw_conv.weight.len() + b.dw_conv.bias.len() + b.norm.gamma.len())
-            + rglru_params
-            + film_params
-            + self.out_norm.gamma.len();
+        let total_params = self.param_count();
         let head_params = self.head.weight.len() + self.head.bias.len();
-        let total_params = quantized_pw_params + f16_small_params + head_params;
-
-        let pw_bytes = of_blocks(|b| b.pw_expand.packed_bytes() + b.pw_project.packed_bytes());
+        let (quantized_pw_params, pw_bytes) = self
+            .encoder
+            .iter()
+            .chain([&self.trunk])
+            .map(Trunk::pointwise_size)
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let f16_small_params = total_params - quantized_pw_params - head_params;
         let f16_small_bytes = f16_small_params * 2;
         let head_f16_bytes = head_params * 2;
         // Per-row I8 output head weight + F16 scale & F16 bias per output dim.
@@ -417,135 +320,37 @@ impl StudentAcousticModel {
     }
 
     pub fn param_count(&self) -> usize {
-        self.size_breakdown().total_params
-    }
-
-    /// Exports `(packed_bytes, scale)` for each block's 1.58-bit `pw_expand` and `pw_project`.
-    #[optimize(size)]
-    pub(crate) fn export_pointwise_ternary5(&self) -> Option<Vec<PointwiseTernary5Pair>> {
-        self.blocks
-            .iter()
-            .map(|b| match (&b.pw_expand, &b.pw_project) {
-                (PointwiseLayer::Bit158(exp), PointwiseLayer::Bit158(proj)) => {
-                    Some((exp.export_ternary5(), proj.export_ternary5()))
-                }
-                _ => None,
-            })
-            .collect()
+        self.weights().iter().map(|w| w.len()).sum()
     }
 
     #[optimize(size)]
     pub fn copy_params_to(&self, dst: &mut [f32]) {
-        assert_eq!(dst.len(), self.param_count());
-        let mut off = 0;
-        let mut push = |src: &[f32]| {
-            dst[off..off + src.len()].copy_from_slice(src);
-            off += src.len();
-        };
-        push(&self.tok_emb.weight);
-        push(&self.stress_emb.weight);
-        push(&self.voice_emb.weight);
-        push(&self.frame_pos.weight);
-        push(&self.frame_pos.bias);
-        for b in &self.blocks {
-            push(&b.dw_conv.weight);
-            push(&b.dw_conv.bias);
+        let mut rest = dst;
+        for w in self.weights() {
+            let part = rest.split_off_mut(..w.len()).expect("dst is shorter than the weights");
+            part.copy_from_slice(w);
         }
-        for r in &self.rglrus {
-            let mut tmp = vec![0.0f32; r.param_count()];
-            r.copy_params_to(&mut tmp);
-            push(&tmp);
-        }
-        for b in &self.blocks {
-            push(&b.norm.gamma);
-            push(b.pw_expand.shadow_weight());
-            push(b.pw_project.shadow_weight());
-        }
-        for f in &self.films {
-            push(&f.gamma);
-            push(&f.beta);
-        }
-        push(&self.out_norm.gamma);
-        push(&self.head.weight);
-        push(&self.head.bias);
-        debug_assert_eq!(off, dst.len());
+        assert!(rest.is_empty(), "dst is longer than the weights");
     }
 
     #[optimize(size)]
     pub fn copy_params_from(&mut self, src: &[f32]) {
-        assert_eq!(src.len(), self.param_count());
-        let mut off = 0;
-        let mut pull = |dst: &mut [f32]| {
-            dst.copy_from_slice(&src[off..off + dst.len()]);
-            off += dst.len();
-        };
-        pull(&mut self.tok_emb.weight);
-        pull(&mut self.stress_emb.weight);
-        pull(&mut self.voice_emb.weight);
-        pull(&mut self.frame_pos.weight);
-        pull(&mut self.frame_pos.bias);
-        for b in &mut self.blocks {
-            pull(&mut b.dw_conv.weight);
-            pull(&mut b.dw_conv.bias);
+        let mut rest = src;
+        for w in self.weights_mut() {
+            let part = rest.split_off(..w.len()).expect("src is shorter than the weights");
+            w.copy_from_slice(part);
         }
-        for r in &mut self.rglrus {
-            let mut tmp = vec![0.0f32; r.param_count()];
-            pull(&mut tmp);
-            r.copy_params_from(&tmp);
-        }
-        for b in &mut self.blocks {
-            pull(&mut b.norm.gamma);
-            pull(b.pw_expand.shadow_weight_mut());
-            pull(b.pw_project.shadow_weight_mut());
-        }
-        for f in &mut self.films {
-            pull(&mut f.gamma);
-            pull(&mut f.beta);
-        }
-        pull(&mut self.out_norm.gamma);
-        pull(&mut self.head.weight);
-        pull(&mut self.head.bias);
-        debug_assert_eq!(off, src.len());
+        assert!(rest.is_empty(), "src is longer than the weights");
     }
 
-    #[optimize(size)]
+    #[optimize(speed)]
     pub fn accumulate_grads_into(&self, dst: &mut [f32]) {
-        assert_eq!(dst.len(), self.param_count());
-        let mut off = 0;
-        let mut add = |src: &[f32]| {
-            for (d, &s) in dst[off..off + src.len()].iter_mut().zip(src) {
-                *d += s;
-            }
-            off += src.len();
-        };
-        add(&self.tok_emb.grad_weight);
-        add(&self.stress_emb.grad_weight);
-        add(&self.voice_emb.grad_weight);
-        add(&self.frame_pos.grad_weight);
-        add(&self.frame_pos.grad_bias);
-        for b in &self.blocks {
-            add(&b.dw_conv.grad_weight);
-            add(&b.dw_conv.grad_bias);
+        let mut rest = dst;
+        for g in self.grads() {
+            let part = rest.split_off_mut(..g.len()).expect("dst is shorter than the weights");
+            part.iter_mut().zip(g).for_each(|(d, s)| *d += s);
         }
-        for r in &self.rglrus {
-            let n = r.param_count();
-            let mut tmp = vec![0.0f32; n];
-            r.copy_grads_to(&mut tmp);
-            add(&tmp);
-        }
-        for b in &self.blocks {
-            add(&b.norm.grad_gamma);
-            add(b.pw_expand.grad_weight());
-            add(b.pw_project.grad_weight());
-        }
-        for f in &self.films {
-            add(&f.grad_gamma);
-            add(&f.grad_beta);
-        }
-        add(&self.out_norm.grad_gamma);
-        add(&self.head.grad_weight);
-        add(&self.head.grad_bias);
-        debug_assert_eq!(off, dst.len());
+        assert!(rest.is_empty(), "dst is longer than the weights");
     }
 
     /// Exports quantized pointwise weights (`Ternary5`/`I4`) + `F16` small layers + `F16` head
@@ -554,256 +359,103 @@ impl StudentAcousticModel {
     pub fn export_packed_bytes(&self) -> Vec<u8> {
         let sz = self.size_breakdown();
         let mut out = Vec::with_capacity(sz.total_bytes_f16_head);
-        for b in &self.blocks {
+        let trunks = || self.encoder.iter().chain([&self.trunk]);
+        for b in trunks().flat_map(|t| &t.blocks) {
             b.pw_expand.export_packed_into(&mut out);
             b.pw_project.export_packed_into(&mut out);
         }
-
-        let mut push_f16 = |slice: &[f32]| {
-            for &v in slice {
-                out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+        let quantized: Vec<_> = trunks().flat_map(Trunk::pointwise_weights).collect();
+        for w in self.weights() {
+            if !quantized.iter().any(|q| std::ptr::eq(*q, w)) {
+                out.extend(w.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()));
             }
-        };
-        push_f16(&self.tok_emb.weight);
-        push_f16(&self.stress_emb.weight);
-        push_f16(&self.voice_emb.weight);
-        push_f16(&self.frame_pos.weight);
-        push_f16(&self.frame_pos.bias);
-        for b in &self.blocks {
-            push_f16(&b.dw_conv.weight);
-            push_f16(&b.dw_conv.bias);
         }
-        for r in &self.rglrus {
-            let mut tmp = vec![0.0f32; r.param_count()];
-            r.copy_params_to(&mut tmp);
-            push_f16(&tmp);
-        }
-        for b in &self.blocks {
-            push_f16(&b.norm.gamma);
-        }
-        for f in &self.films {
-            push_f16(&f.gamma);
-            push_f16(&f.beta);
-        }
-        push_f16(&self.out_norm.gamma);
-        push_f16(&self.head.weight);
-        push_f16(&self.head.bias);
         debug_assert_eq!(out.len(), sz.total_bytes_f16_head);
         out
     }
 
-    #[inline]
-    fn step_is_reversed(&self, step: usize) -> bool {
-        self.config.arch == ArchKind::HybridConvBiRgLruBit158 && step % 2 == 1
+    /// The sum of the token, stress and voice embeddings of each position.
+    fn embed(&self, tokens: &[usize], stress: &[usize], voice_id: usize) -> Vec<f32> {
+        let c = self.config.channels;
+        let mut out = vec![0.0f32; tokens.len() * c];
+        let mut stress_out = vec![0.0f32; tokens.len() * c];
+        self.tok_emb.forward(tokens, &mut out);
+        self.stress_emb.forward(stress, &mut stress_out);
+        let voice = &self.voice_emb.weight[voice_id * c..(voice_id + 1) * c];
+        for (row, s) in out.chunks_exact_mut(c).zip(stress_out.chunks_exact(c)) {
+            for ch in 0..c {
+                row[ch] += s[ch] + voice[ch];
+            }
+        }
+        out
+    }
+
+    fn voice_backward(&mut self, voice_id: usize, grad: &[f32]) {
+        let c = self.config.channels;
+        let voice = &mut self.voice_emb.grad_weight[voice_id * c..(voice_id + 1) * c];
+        for row in grad.chunks_exact(c) {
+            voice.iter_mut().zip(row).for_each(|(v, g)| *v += g);
+        }
     }
 
     #[optimize(speed)]
     pub fn forward(&mut self, sample: &AcousticSample, out_135: &mut [f32]) {
         let t_len = sample.num_frames;
         let c = self.config.channels;
-        let h = self.config.hidden_dim;
-        let len_c = t_len * c;
-        let len_h = t_len * h;
         assert_eq!(out_135.len(), t_len * ACOUSTIC_DIM);
 
-        self.cached_seq_len = t_len;
-        self.cached_h0.resize(len_c, 0.0);
-        let mut tok_out = vec![0.0f32; len_c];
-        let mut stress_out = vec![0.0f32; len_c];
-        let mut pos_out = vec![0.0f32; len_c];
-
-        self.tok_emb.forward(&sample.token_ids, &mut tok_out);
-        self.stress_emb.forward(&sample.stress_ids, &mut stress_out);
-        self.frame_pos.forward(&sample.pos_feats, t_len, &mut pos_out);
-        let voice_vec = &self.voice_emb.weight[sample.voice_id * c..(sample.voice_id + 1) * c];
-
-        for t in 0..t_len {
-            let base = t * c;
-            for ch in 0..c {
-                self.cached_h0[base + ch] =
-                    tok_out[base + ch] + stress_out[base + ch] + pos_out[base + ch] + voice_vec[ch];
+        let mut start = vec![0.0f32; t_len * c];
+        self.frame_pos.forward(&sample.pos_feats, t_len, &mut start);
+        let (ids, stress) = match self.encoder {
+            Some(_) => (&sample.tokens, &sample.token_stress),
+            None => (&sample.token_ids, &sample.stress_ids),
+        };
+        let embedded = self.embed(ids, stress, sample.voice_id);
+        if let Some(encoder) = &mut self.encoder {
+            encoder.forward(embedded, sample.tokens.len(), &mut self.encoded);
+            let voice = &self.voice_emb.weight[sample.voice_id * c..(sample.voice_id + 1) * c];
+            for (row, &owner) in start.chunks_exact_mut(c).zip(&sample.owners) {
+                let encoded = &self.encoded[owner as usize * c..(owner as usize + 1) * c];
+                for ch in 0..c {
+                    row[ch] += encoded[ch] + voice[ch];
+                }
             }
+        } else {
+            start.iter_mut().zip(&embedded).for_each(|(s, e)| *s += e);
         }
 
-        let mut cur = self.cached_h0.clone();
-        let mut film_out = vec![0.0f32; len_c];
-        let mut rev_in = Vec::new();
-        let mut rev_out = Vec::new();
-
-        for step in 0..self.config.num_loops {
-            let block = step % self.blocks.len();
-            self.step_inputs[step].clear();
-            self.step_inputs[step].extend_from_slice(&cur);
-
-            self.dw_outs[step].resize(len_c, 0.0);
-            self.blocks[block].dw_conv.forward(
-                &self.step_inputs[step],
-                t_len,
-                &mut self.dw_outs[step],
-            );
-
-            self.mix_outs[step].resize(len_c, 0.0);
-            if self.config.arch.has_rglru() {
-                self.rglru_outs[step].resize(len_c, 0.0);
-                if self.step_is_reversed(step) {
-                    reverse_seq(&self.dw_outs[step], t_len, c, &mut rev_in);
-                    rev_out.resize(len_c, 0.0);
-                    self.rglrus[step].forward(&rev_in, t_len, &mut rev_out);
-                    reverse_seq(&rev_out, t_len, c, &mut self.rglru_outs[step]);
-                } else {
-                    self.rglrus[step].forward(
-                        &self.dw_outs[step],
-                        t_len,
-                        &mut self.rglru_outs[step],
-                    );
-                }
-                for i in 0..len_c {
-                    self.mix_outs[step][i] = self.dw_outs[step][i] + self.rglru_outs[step][i];
-                }
-            } else {
-                self.mix_outs[step].copy_from_slice(&self.dw_outs[step]);
-            }
-
-            self.norm_outs[step].resize(len_c, 0.0);
-            self.blocks[block].norm.forward(&self.mix_outs[step], t_len, &mut self.norm_outs[step]);
-
-            self.exp_outs[step].resize(len_h, 0.0);
-            self.blocks[block].pw_expand.forward(
-                &self.norm_outs[step],
-                t_len,
-                &mut self.exp_outs[step],
-            );
-
-            self.act_outs[step].resize(len_h, 0.0);
-            Silu::forward(&self.exp_outs[step], &mut self.act_outs[step]);
-
-            self.proj_outs[step].resize(len_c, 0.0);
-            self.blocks[block].pw_project.forward(
-                &self.act_outs[step],
-                t_len,
-                &mut self.proj_outs[step],
-            );
-
-            self.films[step].forward(&self.proj_outs[step], t_len, &mut film_out);
-            for i in 0..len_c {
-                cur[i] += film_out[i];
-            }
-        }
-
-        self.cached_trunk_out = cur;
-        self.cached_out_norm.resize(len_c, 0.0);
-        self.out_norm.forward(&self.cached_trunk_out, t_len, &mut self.cached_out_norm);
-        self.head.forward(&self.cached_out_norm, t_len, out_135);
+        self.trunk.forward(start, t_len, &mut self.trunk_out);
+        self.head.forward(&self.trunk_out, t_len, out_135);
     }
 
     #[optimize(speed)]
     pub fn backward(&mut self, sample: &AcousticSample, grad_out_135: &[f32]) {
         let t_len = sample.num_frames;
         let c = self.config.channels;
-        let h = self.config.hidden_dim;
-        let len_c = t_len * c;
-        let len_h = t_len * h;
-        assert_eq!(self.cached_seq_len, t_len);
         assert_eq!(grad_out_135.len(), t_len * ACOUSTIC_DIM);
 
-        let mut grad_out_norm = vec![0.0f32; len_c];
-        self.head.backward(&self.cached_out_norm, grad_out_135, t_len, &mut grad_out_norm);
+        let mut grad_trunk = vec![0.0f32; t_len * c];
+        self.head.backward(&self.trunk_out, grad_out_135, t_len, &mut grad_trunk);
+        let grad_start = self.trunk.backward(&grad_trunk, t_len);
 
-        let mut grad_h = vec![0.0f32; len_c];
-        self.out_norm.backward(&self.cached_trunk_out, &grad_out_norm, t_len, &mut grad_h);
-
-        let mut grad_proj = vec![0.0f32; len_c];
-        let mut grad_act = vec![0.0f32; len_h];
-        let mut grad_exp = vec![0.0f32; len_h];
-        let mut grad_norm = vec![0.0f32; len_c];
-        let mut grad_mix = vec![0.0f32; len_c];
-        let mut grad_dw = vec![0.0f32; len_c];
-        let mut grad_rglru_in = vec![0.0f32; len_c];
-        let mut grad_branch = vec![0.0f32; len_c];
-        let mut rev_in = Vec::new();
-        let mut rev_go = Vec::new();
-        let mut rev_gx = Vec::new();
-
-        for step in (0..self.config.num_loops).rev() {
-            let block = step % self.blocks.len();
-            self.films[step].backward(&self.proj_outs[step], &grad_h, t_len, &mut grad_proj);
-            self.blocks[block].pw_project.backward(
-                &self.act_outs[step],
-                &grad_proj,
-                t_len,
-                &mut grad_act,
-            );
-            Silu::backward(&self.exp_outs[step], &grad_act, &mut grad_exp);
-            self.blocks[block].pw_expand.backward(
-                &self.norm_outs[step],
-                &grad_exp,
-                t_len,
-                &mut grad_norm,
-            );
-            self.blocks[block].norm.backward(
-                &self.mix_outs[step],
-                &grad_norm,
-                t_len,
-                &mut grad_mix,
-            );
-
-            if self.config.arch.has_rglru() {
-                if self.step_is_reversed(step) {
-                    reverse_seq(&self.dw_outs[step], t_len, c, &mut rev_in);
-                    reverse_seq(&grad_mix, t_len, c, &mut rev_go);
-                    rev_gx.resize(len_c, 0.0);
-                    self.rglrus[step].backward(&rev_in, &rev_go, t_len, &mut rev_gx);
-                    reverse_seq(&rev_gx, t_len, c, &mut grad_rglru_in);
-                } else {
-                    self.rglrus[step].backward(
-                        &self.dw_outs[step],
-                        &grad_mix,
-                        t_len,
-                        &mut grad_rglru_in,
-                    );
-                }
-                for i in 0..len_c {
-                    grad_dw[i] = grad_mix[i] + grad_rglru_in[i];
-                }
-            } else {
-                grad_dw.copy_from_slice(&grad_mix);
-            }
-
-            self.blocks[block].dw_conv.backward(
-                &self.step_inputs[step],
-                &grad_dw,
-                t_len,
-                &mut grad_branch,
-            );
-            for i in 0..len_c {
-                grad_h[i] += grad_branch[i];
-            }
-        }
-
-        // Backprop into frontend embeddings and frame_pos
-        self.tok_emb.backward(&sample.token_ids, &grad_h);
-        self.stress_emb.backward(&sample.stress_ids, &grad_h);
         let mut grad_pos_in = vec![0.0f32; t_len * 3];
-        self.frame_pos.backward(&sample.pos_feats, &grad_h, t_len, &mut grad_pos_in);
-
-        let v_grad =
-            &mut self.voice_emb.grad_weight[sample.voice_id * c..(sample.voice_id + 1) * c];
-        for t in 0..t_len {
-            let gh = &grad_h[t * c..(t + 1) * c];
-            for ch in 0..c {
-                v_grad[ch] += gh[ch];
+        self.frame_pos.backward(&sample.pos_feats, &grad_start, t_len, &mut grad_pos_in);
+        self.voice_backward(sample.voice_id, &grad_start);
+        if let Some(encoder) = &mut self.encoder {
+            let n = sample.tokens.len();
+            let mut grad_encoded = vec![0.0f32; n * c];
+            for (row, &owner) in grad_start.chunks_exact(c).zip(&sample.owners) {
+                let to = &mut grad_encoded[owner as usize * c..(owner as usize + 1) * c];
+                to.iter_mut().zip(row).for_each(|(t, g)| *t += g);
             }
+            let grad_tokens = encoder.backward(&grad_encoded, n);
+            self.tok_emb.backward(&sample.tokens, &grad_tokens);
+            self.stress_emb.backward(&sample.token_stress, &grad_tokens);
+            self.voice_backward(sample.voice_id, &grad_tokens);
+        } else {
+            self.tok_emb.backward(&sample.token_ids, &grad_start);
+            self.stress_emb.backward(&sample.stress_ids, &grad_start);
         }
-    }
-}
-
-#[inline]
-pub(crate) fn reverse_seq(src: &[f32], seq_len: usize, channels: usize, dst: &mut Vec<f32>) {
-    dst.resize(seq_len * channels, 0.0);
-    for t in 0..seq_len {
-        let rev_t = seq_len - 1 - t;
-        dst[rev_t * channels..(rev_t + 1) * channels]
-            .copy_from_slice(&src[t * channels..(t + 1) * channels]);
     }
 }
 
@@ -1203,6 +855,10 @@ mod tests {
             voice_id: 0,
             num_frames,
             token_ids,
+            // Two frames for each token, and a last token without any.
+            tokens: (0..=num_frames.div_ceil(2)).map(|i| (i * 5 + 8) % CHIBI_VOCAB_SIZE).collect(),
+            token_stress: (0..=num_frames.div_ceil(2)).map(|i| i % CHIBI_STRESS_SIZE).collect(),
+            owners: (0..num_frames as u32).map(|t| t / 2).collect(),
             stress_ids,
             pos_feats,
             target_f16: target_135.iter().map(|&v| f32_to_f16(v)).collect(),
@@ -1248,6 +904,8 @@ mod tests {
             kernel_size: 3,
             num_loops: 2,
             num_blocks: 2,
+            dilation_cycle: 1,
+            encoder: None,
             seed: 42,
         };
         let sample = make_dummy_sample(99, 5);
@@ -1274,10 +932,10 @@ mod tests {
         for c in 0..cfg.channels {
             let mut mp = model.clone();
             let mut mm = model.clone();
-            mp.rglrus[1].a_param[c] += eps;
-            mm.rglrus[1].a_param[c] -= eps;
+            mp.trunk.rglrus[1].a_param[c] += eps;
+            mm.trunk.rglrus[1].a_param[c] -= eps;
             let num = (eval_loss(&mut mp) - eval_loss(&mut mm)) / (2.0 * eps);
-            let ana = model.rglrus[1].grad_a_param[c];
+            let ana = model.trunk.rglrus[1].grad_a_param[c];
             assert!(
                 (ana - num).abs() < 2e-3,
                 "rglru[1].a_param[{c}]: analytic={ana}, numeric={num}"
@@ -1285,10 +943,10 @@ mod tests {
 
             let mut mp2 = model.clone();
             let mut mm2 = model.clone();
-            mp2.rglrus[0].w_i[c] += eps;
-            mm2.rglrus[0].w_i[c] -= eps;
+            mp2.trunk.rglrus[0].w_i[c] += eps;
+            mm2.trunk.rglrus[0].w_i[c] -= eps;
             let num2 = (eval_loss(&mut mp2) - eval_loss(&mut mm2)) / (2.0 * eps);
-            let ana2 = model.rglrus[0].grad_w_i[c];
+            let ana2 = model.trunk.rglrus[0].grad_w_i[c];
             assert!(
                 (ana2 - num2).abs() < 2e-3,
                 "rglru[0].w_i[{c}]: analytic={ana2}, numeric={num2}"
@@ -1296,13 +954,13 @@ mod tests {
         }
 
         // 2. Depthwise conv weight
-        for i in 0..model.blocks[1].dw_conv.weight.len() {
+        for i in 0..model.trunk.blocks[1].dw_conv.weight.len() {
             let mut mp = model.clone();
             let mut mm = model.clone();
-            mp.blocks[1].dw_conv.weight[i] += eps;
-            mm.blocks[1].dw_conv.weight[i] -= eps;
+            mp.trunk.blocks[1].dw_conv.weight[i] += eps;
+            mm.trunk.blocks[1].dw_conv.weight[i] -= eps;
             let num = (eval_loss(&mut mp) - eval_loss(&mut mm)) / (2.0 * eps);
-            let ana = model.blocks[1].dw_conv.grad_weight[i];
+            let ana = model.trunk.blocks[1].dw_conv.grad_weight[i];
             assert!((ana - num).abs() < 2e-3, "dw_conv.weight[{i}]: analytic={ana}, numeric={num}");
         }
 
@@ -1321,6 +979,59 @@ mod tests {
                 "tok_emb[{active_tok},{c}]: analytic={ana}, numeric={num}"
             );
         }
+    }
+
+    #[test]
+    fn gradients_through_the_encoder_and_dilation_match_finite_differences() {
+        let cfg = StudentConfig {
+            arch: ArchKind::HybridConvRgLruBit158,
+            channels: 4,
+            hidden_dim: 6,
+            kernel_size: 3,
+            num_loops: 3,
+            num_blocks: 1,
+            dilation_cycle: 2,
+            encoder: Some(EncoderConfig { hidden_dim: 5, num_loops: 4, num_blocks: 2 }),
+            seed: 42,
+        };
+        let sample = make_dummy_sample(99, 7);
+        let weights = AcousticLossWeights::default();
+        let mut model = StudentAcousticModel::new(cfg);
+        let loss = |m: &mut StudentAcousticModel| {
+            let mut pred = vec![0.0f32; sample.num_frames * ACOUSTIC_DIM];
+            m.forward(&sample, &mut pred);
+            acoustic_loss(&pred, &sample.target(), sample.num_frames, &weights)
+        };
+        let (_, grad_out) = loss(&mut model);
+        model.zero_grad();
+        model.backward(&sample, &grad_out);
+
+        let eps = 1e-3f32;
+        let trunks = [model.encoder.as_ref().unwrap(), &model.trunk];
+        let quantized: Vec<_> = trunks.into_iter().flat_map(Trunk::pointwise_weights).collect();
+        for (n, w) in model.weights().iter().enumerate() {
+            // The straight-through gradients of the quantized weights are not those of the loss.
+            if quantized.iter().any(|q| std::ptr::eq(*q, *w)) {
+                continue;
+            }
+            for i in (0..w.len()).step_by(w.len().div_ceil(24)) {
+                let nudged = |by: f32| {
+                    let mut m = model.clone();
+                    m.weights_mut()[n][i] += by;
+                    loss(&mut m).0
+                };
+                let numeric = (nudged(eps) - nudged(-eps)) / (2.0 * eps);
+                let analytic = model.grads()[n][i];
+                assert!(
+                    (analytic - numeric).abs() < 2e-3,
+                    "weight {n}[{i}]: analytic={analytic}, numeric={numeric}"
+                );
+            }
+        }
+
+        // The last token has no frames. The others still hear of it.
+        let last = *sample.tokens.last().unwrap() * cfg.channels;
+        assert!(model.tok_emb.grad_weight[last..last + cfg.channels].iter().any(|&g| g != 0.0));
     }
 
     #[test]
@@ -1350,6 +1061,8 @@ mod tests {
                 kernel_size: 3,
                 num_loops: 2,
                 num_blocks: 2,
+                dilation_cycle: 1,
+                encoder: None,
                 seed: 7,
             };
             let (model, res) = run_ablation_experiment(

@@ -11,7 +11,6 @@ use karikari_core::g2p::{
 use karikari_core::quant::f32_to_f16;
 use karikari_engine::duration::ARCH_DURATION_RGLRU_BIT158;
 
-use crate::ablation::reverse_seq;
 use crate::conv::{DepthwiseConv1d, Film, Silu};
 use crate::layers::{BitLinear, Embedding, Linear, RmsNorm};
 use crate::optim::AdamW;
@@ -19,6 +18,7 @@ use crate::parallel::{accumulate_sample_gradients, balance, default_num_threads}
 use crate::rglru::RgLru;
 use crate::safetensors::TeacherCacheRecord;
 use crate::schedule::{CosineLr, clip_grad_norm};
+use crate::trunk::reverse_seq;
 
 #[derive(Debug, Clone, Copy)]
 pub struct DurationTrainConfig {

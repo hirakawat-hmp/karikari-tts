@@ -13,6 +13,7 @@ use karikari_core::QuantKind;
 use karikari_core::quant::{f16_to_f32, ternary5_byte_len};
 
 use crate::bitlinear::ternary5_matvec;
+use crate::duration::ExpandedFrames;
 use crate::math::{expf, lnf, sqrtf};
 
 /// Fixed binary header size for `SectionKind::AcousticModel`.
@@ -48,6 +49,8 @@ pub struct AcousticConfig {
     pub num_loops: usize,
     /// Sets of `DWConv + RmsNorm + FFN` weights. Loop `i` uses set `i % num_blocks`.
     pub num_blocks: usize,
+    /// Rounds after which the spacing of the convolutions (1, 2, 4, ...) starts over.
+    pub dilation_cycle: usize,
     /// Whether every second loop's `RgLru` runs from the last frame to the first.
     pub bidirectional: bool,
     pub acoustic_dim: usize,
@@ -82,12 +85,23 @@ pub(crate) struct BlockWeights {
     pub project_scale: f32,
 }
 
+/// How many frames apart the convolution of a step looks: 1, 2, 4, ... for successive rounds through the
+/// blocks, starting over after `cycle` rounds.
+#[inline]
+pub fn step_dilation(step: usize, num_blocks: usize, cycle: usize) -> usize {
+    1 << ((step / num_blocks) % cycle)
+}
+
+/// The largest spacing that a file may ask for is `2^(MAX_DILATION_CYCLE - 1)` frames.
+const MAX_DILATION_CYCLE: usize = 8;
+
 /// The loops of a model, which [`Trunk::run`] applies to `[T, C]` hidden states.
 #[derive(Debug, Clone)]
 pub(crate) struct Trunk {
     pub channels: usize,
     pub hidden_dim: usize,
     pub kernel_size: usize,
+    pub dilation_cycle: usize,
     pub bidirectional: bool,
     pub blocks: Vec<BlockWeights>,
     pub rglrus: Vec<RgLruWeights>,
@@ -105,6 +119,8 @@ enum OutputHead {
 #[derive(Debug, Clone)]
 pub struct AcousticModel {
     pub config: AcousticConfig,
+    /// Layers over the tokens, before they are spread over the frames.
+    encoder: Option<Trunk>,
     trunk: Trunk,
     tok_emb: Vec<f32>,
     stress_emb: Vec<f32>,
@@ -180,6 +196,7 @@ pub(crate) fn read_rglru(bytes: &[u8], cursor: &mut usize, c: usize) -> Option<R
 }
 
 #[optimize(speed)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn depthwise_conv1d_forward(
     x: &[f32],
     weight: &[f32],
@@ -187,6 +204,7 @@ pub(crate) fn depthwise_conv1d_forward(
     seq_len: usize,
     channels: usize,
     kernel_size: usize,
+    dilation: usize,
     out: &mut [f32],
 ) {
     let pad = (kernel_size / 2) as isize;
@@ -194,7 +212,7 @@ pub(crate) fn depthwise_conv1d_forward(
         let y_t = &mut out[t * channels..(t + 1) * channels];
         y_t.copy_from_slice(bias);
         for k in 0..kernel_size {
-            let src_t = t as isize + k as isize - pad;
+            let src_t = t as isize + (k as isize - pad) * dilation as isize;
             if src_t >= 0 && (src_t as usize) < seq_len {
                 let st = src_t as usize;
                 let x_st = &x[st * channels..(st + 1) * channels];
@@ -259,6 +277,7 @@ impl Trunk {
         kernel_size: usize,
         num_loops: usize,
         num_blocks: usize,
+        dilation_cycle: usize,
         bidirectional: bool,
         inputs: impl FnOnce(&mut usize) -> Option<T>,
     ) -> Option<(Self, T)> {
@@ -299,6 +318,7 @@ impl Trunk {
             channels,
             hidden_dim,
             kernel_size,
+            dilation_cycle,
             bidirectional,
             blocks,
             rglrus,
@@ -322,7 +342,17 @@ impl Trunk {
         for (step, (rglru, film)) in self.rglrus.iter().zip(&self.films).enumerate() {
             let block = &self.blocks[step % self.blocks.len()];
             let (weight, bias) = (&block.dw_weight, &block.dw_bias);
-            depthwise_conv1d_forward(&cur, weight, bias, seq_len, c, self.kernel_size, &mut mixed);
+            let dilation = step_dilation(step, self.blocks.len(), self.dilation_cycle);
+            depthwise_conv1d_forward(
+                &cur,
+                weight,
+                bias,
+                seq_len,
+                c,
+                self.kernel_size,
+                dilation,
+                &mut mixed,
+            );
             state.fill(0.0);
             let reversed = self.bidirectional && step % 2 == 1;
             rglru_forward(&mixed, rglru, seq_len, c, reversed, &mut state, &mut recurrent);
@@ -395,7 +425,14 @@ impl AcousticModel {
             1 => true,
             _ => return Err(AcousticError::InvalidConfig),
         };
-        // The last 3 bytes are reserved.
+        // Zero in files from before the convolutions could be spaced.
+        let dilation_cycle = (bytes[cursor + 3] as usize).max(1);
+        let has_encoder = match bytes[cursor + 4] {
+            0 => false,
+            1 => true,
+            _ => return Err(AcousticError::InvalidConfig),
+        };
+        // The last byte is reserved.
         cursor += 6;
 
         if vocab_size == 0
@@ -407,6 +444,7 @@ impl AcousticModel {
             || kernel_size % 2 == 0
             || num_loops == 0
             || num_blocks > num_loops
+            || dilation_cycle > MAX_DILATION_CYCLE
             || acoustic_dim == 0
         {
             return Err(AcousticError::InvalidConfig);
@@ -427,6 +465,7 @@ impl AcousticModel {
                 kernel_size,
                 num_loops,
                 num_blocks,
+                dilation_cycle,
                 bidirectional,
                 |cursor| {
                     Some((
@@ -461,6 +500,35 @@ impl AcousticModel {
             _ => unreachable!(),
         };
 
+        let encoder = if has_encoder {
+            let hidden_dim =
+                read_u16_le(bytes, &mut cursor).ok_or(AcousticError::TruncatedPayload)? as usize;
+            let &[num_loops, num_blocks] =
+                read_bytes(bytes, &mut cursor, 2).ok_or(AcousticError::TruncatedPayload)?
+            else {
+                return Err(AcousticError::TruncatedPayload);
+            };
+            if hidden_dim == 0 || num_blocks == 0 || num_blocks > num_loops {
+                return Err(AcousticError::InvalidConfig);
+            }
+            let (encoder, ()) = Trunk::read(
+                bytes,
+                &mut cursor,
+                channels,
+                hidden_dim,
+                kernel_size,
+                num_loops as usize,
+                num_blocks as usize,
+                dilation_cycle,
+                true,
+                |_| Some(()),
+            )
+            .ok_or(AcousticError::TruncatedPayload)?;
+            Some(encoder)
+        } else {
+            None
+        };
+
         Ok(Self {
             config: AcousticConfig {
                 vocab_size,
@@ -471,10 +539,12 @@ impl AcousticModel {
                 kernel_size,
                 num_loops,
                 num_blocks,
+                dilation_cycle,
                 bidirectional,
                 acoustic_dim,
                 head_quant,
             },
+            encoder,
             trunk,
             tok_emb,
             stress_emb,
@@ -485,17 +555,21 @@ impl AcousticModel {
         })
     }
 
-    /// Runs full-utterance inference from frame-expanded inputs to `[num_frames, acoustic_dim]`.
+    /// Turns the tokens of an utterance, spread over `frames`, into `[num_frames, acoustic_dim]`.
     #[optimize(speed)]
-    pub fn infer_frames(
+    pub fn infer(
         &self,
-        frame_token_ids: &[u16],
-        frame_stress: &[i8],
-        frame_pos_feats: &[f32],
+        token_ids: &[u16],
+        stress: &[i8],
+        frames: &ExpandedFrames,
         voice_id: usize,
     ) -> Result<Vec<f32>, AcousticError> {
-        let num_frames = frame_token_ids.len();
-        if frame_stress.len() != num_frames || frame_pos_feats.len() != num_frames * 3 {
+        let num_frames = frames.owners.len();
+        let owned = |&owner: &u32| (owner as usize) < token_ids.len();
+        if stress.len() != token_ids.len()
+            || frames.pos_feats.len() != num_frames * 3
+            || !frames.owners.iter().all(owned)
+        {
             return Err(AcousticError::InvalidInputLength);
         }
         if voice_id >= self.config.num_voices {
@@ -512,23 +586,31 @@ impl AcousticModel {
         let out_dim = self.config.acoustic_dim;
         let voice_vec = &self.voice_emb[voice_id * c..(voice_id + 1) * c];
 
-        let mut cur = vec![0.0f32; num_frames * c];
-        for t in 0..num_frames {
-            let tid = (frame_token_ids[t] as usize).min(self.config.vocab_size - 1);
-            let sid = (frame_stress[t].max(0) as usize).min(self.config.stress_size - 1);
+        // One row for each token, which its frames start from.
+        let mut tokens = Vec::with_capacity(token_ids.len() * c);
+        for (&tid, &sid) in token_ids.iter().zip(stress) {
+            let tid = (tid as usize).min(self.config.vocab_size - 1);
+            let sid = (sid.max(0) as usize).min(self.config.stress_size - 1);
             let te = &self.tok_emb[tid * c..(tid + 1) * c];
             let se = &self.stress_emb[sid * c..(sid + 1) * c];
-            let p0 = frame_pos_feats[t * 3];
-            let p1 = frame_pos_feats[t * 3 + 1];
-            let p2 = frame_pos_feats[t * 3 + 2];
+            tokens.extend((0..c).map(|ch| te[ch] + se[ch] + voice_vec[ch]));
+        }
+        if let Some(encoder) = &self.encoder {
+            tokens = encoder.run(tokens, token_ids.len());
+            for row in tokens.chunks_exact_mut(c) {
+                row.iter_mut().zip(voice_vec).for_each(|(t, v)| *t += v);
+            }
+        }
+
+        let mut cur = vec![0.0f32; num_frames * c];
+        for (t, &owner) in frames.owners.iter().enumerate() {
+            let token = &tokens[owner as usize * c..(owner as usize + 1) * c];
+            let pos = &frames.pos_feats[t * 3..t * 3 + 3];
             let dst = &mut cur[t * c..(t + 1) * c];
             for ch in 0..c {
-                let w_off = ch * 3;
-                let pos_proj = self.frame_pos_weight[w_off] * p0
-                    + self.frame_pos_weight[w_off + 1] * p1
-                    + self.frame_pos_weight[w_off + 2] * p2
-                    + self.frame_pos_bias[ch];
-                dst[ch] = te[ch] + se[ch] + voice_vec[ch] + pos_proj;
+                let w = &self.frame_pos_weight[ch * 3..ch * 3 + 3];
+                let pos_proj = w[0] * pos[0] + w[1] * pos[1] + w[2] * pos[2];
+                dst[ch] = token[ch] + pos_proj + self.frame_pos_bias[ch];
             }
         }
 
@@ -661,8 +743,9 @@ mod tests {
         let toks = [1u16, 2, 3, 4];
         let stress = [0i8, 1, 2, 3];
         let pos = [0.25f32, 0.75, 0.3, 0.75, 0.25, 0.3, 0.5, 0.5, 0.2, 0.5, 0.5, 0.2];
-        let y_f16 = m_f16.infer_frames(&toks, &stress, &pos, 0).unwrap();
-        let y_i8 = m_i8.infer_frames(&toks, &stress, &pos, 0).unwrap();
+        let frames = ExpandedFrames { owners: vec![0, 1, 2, 3], pos_feats: pos.to_vec() };
+        let y_f16 = m_f16.infer(&toks, &stress, &frames, 0).unwrap();
+        let y_i8 = m_i8.infer(&toks, &stress, &frames, 0).unwrap();
         assert_eq!(y_f16.len(), 4 * 5);
         for (&a, &b) in y_f16.iter().zip(&y_i8) {
             assert!(a.is_finite() && b.is_finite());
@@ -674,10 +757,14 @@ mod tests {
     fn acoustic_rejects_malformed_and_oob_voice() {
         let mut bytes = make_synthetic_acoustic_bytes(QuantKind::F16);
         let model = AcousticModel::from_bytes(&bytes).unwrap();
+        let frames = ExpandedFrames { owners: vec![0], pos_feats: vec![0.5, 0.5, 0.2] };
         assert!(matches!(
-            model.infer_frames(&[1], &[0], &[0.5, 0.5, 0.2], 2),
+            model.infer(&[1], &[0], &frames, 2),
             Err(AcousticError::VoiceOutOfRange { .. })
         ));
+        // A frame that belongs to a token that is not there.
+        let stray = ExpandedFrames { owners: vec![1], ..frames };
+        assert_eq!(model.infer(&[1], &[0], &stray, 0), Err(AcousticError::InvalidInputLength));
         bytes.pop();
         assert_eq!(AcousticModel::from_bytes(&bytes).unwrap_err(), AcousticError::TruncatedPayload);
     }

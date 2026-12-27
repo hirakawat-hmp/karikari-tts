@@ -17,3 +17,4 @@ pub mod safetensors;
 pub mod schedule;
 pub mod simd;
 pub mod teacher;
+pub mod trunk;
