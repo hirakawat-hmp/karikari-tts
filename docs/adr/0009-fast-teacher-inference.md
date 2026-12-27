@@ -42,8 +42,9 @@ teacher-data MODELS OUT.jsonl 60 texts.jsonl                                    
 |---|---:|---:|
 | Intel Xeon Platinum 8573C | 13分49秒 | 12分23秒 |
 | AMD EPYC 9V74 | 19分06秒 | 17分34秒 |
+| AMD EPYC 7763 | 20分43秒 | 18分41秒 |
 
-この2台でも、教師データの SHA-256 は一致した。
+この3台でも、教師データの SHA-256 は一致した。
 
 ### 本家との差
 
