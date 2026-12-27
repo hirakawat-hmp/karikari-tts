@@ -12,7 +12,7 @@ on:
       options:
         description: The shape of the model and other options of `karikari train-kkts`
         type: string
-        default: --arch causal --blocks 1
+        default: --arch causal --blocks 1 --dilation-cycle 3 --encoder-hidden 256
       epochs:
         description: Rounds through the data
         type: number
