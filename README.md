@@ -38,6 +38,8 @@
 | yamato（`--voice 0`） | 大雪の夜、峠の茶屋には、行き場をなくした旅人たちが、身を寄せ合っていた。 | [yamato.wav](samples/yamato.wav?raw=true) |
 | mio（`--voice 1`） | 吹奏楽部の兄は、重いテューバを背負って、毎朝坂道をのぼっていく。 | [mio.wav](samples/mio.wav?raw=true) |
 
+学習に使っていない199文を読ませて Whisper small に書き起こさせると、カナの誤り率は 2.6% でした。お手本の chibi-tts は、同じ測り方で 1.6% です（[測り方](docs/adr/0015-voice-weights-v0.2.0.md)）。
+
 ## ワークスペース構成
 
 | パス | 役割 |
