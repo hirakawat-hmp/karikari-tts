@@ -1,0 +1,3 @@
+# Every browser released since 2023 has SIMD, and without it speech takes about three times as long.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
