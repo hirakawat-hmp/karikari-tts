@@ -24,6 +24,15 @@ Files in this repository derived from external sources:
   sentences of the distillation corpus; no sentence is contained in the file.
   tools/g2p/build_lexicon.py and `karikari build-dict` rebuild it.
 
+- assets/ja.kkts, the voice model. It contains assets/ja.kkgd (above) and weights trained from
+  scratch on the output of the acoustic model of chibi-tts (Simulacra Inc., Apache-2.0), with its
+  voices yamato and mio. The training data is the release dataset-v1 of this repository, described
+  below; its sentences are CC0-1.0. No weight of chibi-tts is contained in the file.
+  docs/adr/0015-voice-weights-v0.2.0.md describes the training.
+
+- samples/*.wav, speech made with assets/ja.kkts. The sentences are from the corpus of chibi-tts
+  (CC0-1.0).
+
 Files attached to releases that are derived from external sources:
 
 - teacher-*.kktc and teacher-ids.jsonl.gz, the teacher data made by tools/teacher-data. The

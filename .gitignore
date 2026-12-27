@@ -1,10 +1,12 @@
 target/
 *.wav
+!/samples/*.wav
 *.bin
 *.safetensors
 *.pt
 *.gguf
 *.kkts
+!/assets/*.kkts
 /data/
 /runs/
 /models/
