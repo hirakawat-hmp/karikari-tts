@@ -53,7 +53,7 @@ macro_rules! widest {
 
 /// `a * b + c`, fused only where the CPU has the instruction.
 #[inline(always)]
-fn mul_add<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
+pub fn mul_add<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
     if FMA { a.mul_add(b, c) } else { a * b + c }
 }
 
@@ -232,26 +232,6 @@ fn silu_backward_inner<const FMA: bool, const LANES: usize>(
 widest! {
     /// The gradient of [`silu`] with respect to `x`.
     pub fn silu_backward(x: &[f32], grad_out: &[f32], grad_x: &mut [f32]) => silu_backward_inner
-}
-
-#[inline(always)]
-fn softmax_inner<const FMA: bool, const LANES: usize>(row: &mut [f32]) {
-    let mut top = f32::NEG_INFINITY;
-    for &v in row.iter() {
-        top = top.max(v);
-    }
-    for v in row.iter_mut() {
-        *v = exp::<FMA>(*v - top);
-    }
-    let inverse = 1.0 / row.iter().sum::<f32>();
-    for v in row.iter_mut() {
-        *v *= inverse;
-    }
-}
-
-widest! {
-    /// Softmax in place.
-    pub fn softmax(row: &mut [f32]) => softmax_inner
 }
 
 #[inline(always)]

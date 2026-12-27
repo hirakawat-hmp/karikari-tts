@@ -19,10 +19,10 @@ pub use karikari_core::g2p::{
 };
 use karikari_core::{ACOUSTIC_DIM, HARMONIC_DIM, NOISE_DIM};
 
+use crate::forward::{CHUNK, Depthwise, Isa, Linear, Norm, Turns, attention, gelu};
 use crate::safetensors::{
     SafeTensors, SafeTensorsError, TeacherCacheError, TeacherCacheRecord, parse_corpus_line,
 };
-use crate::simd::{Layout, gemm_add, softmax};
 
 // --- Pure-Rust ChibiTTS Forward Engine ---
 
@@ -103,74 +103,50 @@ impl TeacherConfig {
     }
 }
 
-struct LayerNormWeights {
-    weight: Vec<f32>,
-    bias: Vec<f32>,
+struct Block {
+    norm1: Norm,
+    /// The queries and keys are in the order that [`Turns`] takes.
+    qkv: Linear,
+    attn_out: Linear,
+    norm2: Norm,
+    depthwise: Depthwise,
+    expand: Linear,
+    project: Linear,
 }
 
-struct LinearWeights {
-    in_dim: usize,
-    out_dim: usize,
-    weight: Vec<f32>,
-    bias: Vec<f32>,
+struct Stack {
+    blocks: Vec<Block>,
+    norm: Norm,
 }
 
-struct Conv1dWeights {
-    in_ch: usize,
-    out_ch: usize,
-    kernel: usize,
-    /// Layout `[out_ch, in_ch, kernel]` as stored by PyTorch `nn.Conv1d`.
-    weight: Vec<f32>,
-    bias: Vec<f32>,
-}
-
-struct DepthwiseConvWeights {
-    channels: usize,
-    kernel: usize,
-    /// Transposed to `[kernel, channels]` for contiguous channel-major loops.
-    weight_kc: Vec<f32>,
-    bias: Vec<f32>,
-}
-
-struct TeacherBlock {
-    norm1: LayerNormWeights,
-    qkv: LinearWeights,
-    attn_out: LinearWeights,
-    norm2: LayerNormWeights,
-    depthwise: DepthwiseConvWeights,
-    expand: LinearWeights,
-    project: LinearWeights,
-}
-
-struct TeacherStack {
-    blocks: Vec<TeacherBlock>,
-    norm: LayerNormWeights,
-}
+/// Taps of the duration predictor's convolutions, which are products over as many rows at once.
+const TAPS: usize = 3;
 
 struct DurationPredictor {
-    conv1: Conv1dWeights,
-    norm1: LayerNormWeights,
-    conv2: Conv1dWeights,
-    norm2: LayerNormWeights,
-    out: LinearWeights,
+    conv1: Linear,
+    norm1: Norm,
+    conv2: Linear,
+    norm2: Norm,
+    out: Linear,
 }
 
 /// Pure-Rust forward-only `simulacra-inc/chibi-tts` teacher model.
 pub struct ChibiTtsTeacher {
     pub config: TeacherConfig,
+    isa: Isa,
     tokens: Vec<f32>,
     stress: Vec<f32>,
     voices: Vec<f32>,
-    encoder: TeacherStack,
+    encoder: Stack,
     duration: DurationPredictor,
     frame_voices: Vec<f32>,
-    frame_position: LinearWeights,
-    prosody_stack: TeacherStack,
-    prosody_head: LinearWeights,
-    prosody_projection: LinearWeights,
-    acoustic_stack: TeacherStack,
-    vocoder_harmonic: LinearWeights,
-    vocoder_noise: LinearWeights,
+    frame_position: Linear,
+    prosody_stack: Stack,
+    prosody_head: Linear,
+    prosody_projection: Linear,
+    acoustic_stack: Stack,
+    vocoder_harmonic: Linear,
+    vocoder_noise: Linear,
 }
 
 #[inline]
@@ -190,85 +166,95 @@ fn load_tensor_checked(
     Ok(view.to_f32_vec()?)
 }
 
-fn load_ln(
-    st: &SafeTensors<'_>,
-    prefix: &str,
-    dim: usize,
-) -> Result<LayerNormWeights, TeacherError> {
-    Ok(LayerNormWeights {
-        weight: load_tensor_checked(st, &format!("{prefix}.weight"), &[dim])?,
-        bias: load_tensor_checked(st, &format!("{prefix}.bias"), &[dim])?,
-    })
+/// Reads layers packed for one [`Isa`].
+struct Loader<'a> {
+    st: SafeTensors<'a>,
+    isa: Isa,
 }
 
-fn load_linear(
-    st: &SafeTensors<'_>,
-    prefix: &str,
-    in_dim: usize,
-    out_dim: usize,
-) -> Result<LinearWeights, TeacherError> {
-    Ok(LinearWeights {
-        in_dim,
-        out_dim,
-        weight: load_tensor_checked(st, &format!("{prefix}.weight"), &[out_dim, in_dim])?,
-        bias: load_tensor_checked(st, &format!("{prefix}.bias"), &[out_dim])?,
-    })
-}
-
-fn load_conv1d(
-    st: &SafeTensors<'_>,
-    prefix: &str,
-    in_ch: usize,
-    out_ch: usize,
-    kernel: usize,
-) -> Result<Conv1dWeights, TeacherError> {
-    Ok(Conv1dWeights {
-        in_ch,
-        out_ch,
-        kernel,
-        weight: load_tensor_checked(st, &format!("{prefix}.weight"), &[out_ch, in_ch, kernel])?,
-        bias: load_tensor_checked(st, &format!("{prefix}.bias"), &[out_ch])?,
-    })
-}
-
-fn load_dw_conv(
-    st: &SafeTensors<'_>,
-    prefix: &str,
-    channels: usize,
-    kernel: usize,
-) -> Result<DepthwiseConvWeights, TeacherError> {
-    let raw = load_tensor_checked(st, &format!("{prefix}.weight"), &[channels, 1, kernel])?;
-    let bias = load_tensor_checked(st, &format!("{prefix}.bias"), &[channels])?;
-    let mut weight_kc = vec![0.0f32; kernel * channels];
-    for c in 0..channels {
-        for k in 0..kernel {
-            weight_kc[k * channels + c] = raw[c * kernel + k];
-        }
+impl Loader<'_> {
+    fn tensor(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, TeacherError> {
+        load_tensor_checked(&self.st, name, shape)
     }
-    Ok(DepthwiseConvWeights { channels, kernel, weight_kc, bias })
-}
 
-fn load_stack(
-    st: &SafeTensors<'_>,
-    prefix: &str,
-    layers: usize,
-    cfg: &TeacherConfig,
-) -> Result<TeacherStack, TeacherError> {
-    let mut blocks = Vec::with_capacity(layers);
-    for idx in 0..layers {
-        let bp = format!("{prefix}.blocks.{idx}");
-        blocks.push(TeacherBlock {
-            norm1: load_ln(st, &format!("{bp}.norm1"), cfg.channels)?,
-            qkv: load_linear(st, &format!("{bp}.attention.qkv"), cfg.channels, 3 * cfg.channels)?,
-            attn_out: load_linear(st, &format!("{bp}.attention.out"), cfg.channels, cfg.channels)?,
-            norm2: load_ln(st, &format!("{bp}.norm2"), cfg.channels)?,
-            depthwise: load_dw_conv(st, &format!("{bp}.depthwise"), cfg.channels, cfg.kernel)?,
-            expand: load_linear(st, &format!("{bp}.expand"), cfg.channels, cfg.feedforward)?,
-            project: load_linear(st, &format!("{bp}.project"), cfg.feedforward, cfg.channels)?,
-        });
+    fn norm(&self, prefix: &str, dim: usize) -> Result<Norm, TeacherError> {
+        Ok(Norm {
+            weight: self.tensor(&format!("{prefix}.weight"), &[dim])?,
+            bias: self.tensor(&format!("{prefix}.bias"), &[dim])?,
+        })
     }
-    let norm = load_ln(st, &format!("{prefix}.norm"), cfg.channels)?;
-    Ok(TeacherStack { blocks, norm })
+
+    fn linear(&self, prefix: &str, inputs: usize, outputs: usize) -> Result<Linear, TeacherError> {
+        self.reordered(prefix, inputs, outputs, |o| o)
+    }
+
+    /// A layer whose output `o` is output `from(o)` of the file.
+    fn reordered(
+        &self,
+        prefix: &str,
+        inputs: usize,
+        outputs: usize,
+        from: impl Fn(usize) -> usize,
+    ) -> Result<Linear, TeacherError> {
+        let weight = self.tensor(&format!("{prefix}.weight"), &[outputs, inputs])?;
+        let bias = self.tensor(&format!("{prefix}.bias"), &[outputs])?;
+        let bias = (0..outputs).map(|o| bias[from(o)]).collect();
+        Ok(Linear::new(self.isa, inputs, bias, |o, i| weight[from(o) * inputs + i]))
+    }
+
+    /// A convolution over [`TAPS`] rows, as a product with those rows one after the other.
+    fn conv(&self, prefix: &str, inputs: usize, outputs: usize) -> Result<Linear, TeacherError> {
+        let weight = self.tensor(&format!("{prefix}.weight"), &[outputs, inputs, TAPS])?;
+        let bias = self.tensor(&format!("{prefix}.bias"), &[outputs])?;
+        Ok(Linear::new(self.isa, TAPS * inputs, bias, |o, i| {
+            weight[(o * inputs + i % inputs) * TAPS + i / inputs]
+        }))
+    }
+
+    fn depthwise(
+        &self,
+        prefix: &str,
+        channels: usize,
+        taps: usize,
+    ) -> Result<Depthwise, TeacherError> {
+        let weight = self.tensor(&format!("{prefix}.weight"), &[channels, 1, taps])?;
+        let by_taps = (0..taps).flat_map(|k| weight.iter().skip(k).step_by(taps).copied());
+        Ok(Depthwise {
+            weight: by_taps.collect(),
+            bias: self.tensor(&format!("{prefix}.bias"), &[channels])?,
+        })
+    }
+
+    fn stack(
+        &self,
+        prefix: &str,
+        layers: usize,
+        cfg: &TeacherConfig,
+    ) -> Result<Stack, TeacherError> {
+        let (c, ff) = (cfg.channels, cfg.feedforward);
+        let half = c / cfg.heads / 2;
+        // The pairs of a head's queries and keys that turn together lie side by side in the file.
+        let from = |o: usize| {
+            let (head, i) = (o - o % (2 * half), o % (2 * half));
+            if o < 2 * c { head + i % half * 2 + i / half } else { o }
+        };
+        let block = |idx: usize| {
+            let bp = format!("{prefix}.blocks.{idx}");
+            Ok(Block {
+                norm1: self.norm(&format!("{bp}.norm1"), c)?,
+                qkv: self.reordered(&format!("{bp}.attention.qkv"), c, 3 * c, from)?,
+                attn_out: self.linear(&format!("{bp}.attention.out"), c, c)?,
+                norm2: self.norm(&format!("{bp}.norm2"), c)?,
+                depthwise: self.depthwise(&format!("{bp}.depthwise"), c, cfg.kernel)?,
+                expand: self.linear(&format!("{bp}.expand"), c, ff)?,
+                project: self.linear(&format!("{bp}.project"), ff, c)?,
+            })
+        };
+        Ok(Stack {
+            blocks: (0..layers).map(block).collect::<Result<_, TeacherError>>()?,
+            norm: self.norm(&format!("{prefix}.norm"), c)?,
+        })
+    }
 }
 
 impl ChibiTtsTeacher {
@@ -278,33 +264,38 @@ impl ChibiTtsTeacher {
         bytes: &[u8],
         config: TeacherConfig,
     ) -> Result<Self, TeacherError> {
-        let st = SafeTensors::parse(bytes)?;
+        Self::for_isa(bytes, config, Isa::available()[0])
+    }
+
+    #[optimize(size)]
+    fn for_isa(bytes: &[u8], config: TeacherConfig, isa: Isa) -> Result<Self, TeacherError> {
+        let l = Loader { st: SafeTensors::parse(bytes)?, isa };
         let c = config.channels;
         let p = config.predictor_channels;
 
-        let tokens = load_tensor_checked(&st, "tokens.weight", &[config.vocab_size, c])?;
-        let stress = load_tensor_checked(&st, "stress.weight", &[config.stress_size, c])?;
-        let voices = load_tensor_checked(&st, "voices.weight", &[config.num_voices, c])?;
-        let encoder = load_stack(&st, "encoder", config.encoder_layers, &config)?;
+        let tokens = l.tensor("tokens.weight", &[config.vocab_size, c])?;
+        let stress = l.tensor("stress.weight", &[config.stress_size, c])?;
+        let voices = l.tensor("voices.weight", &[config.num_voices, c])?;
+        let encoder = l.stack("encoder", config.encoder_layers, &config)?;
         let duration = DurationPredictor {
-            conv1: load_conv1d(&st, "duration.conv1", c, p, 3)?,
-            norm1: load_ln(&st, "duration.norm1", p)?,
-            conv2: load_conv1d(&st, "duration.conv2", p, p, 3)?,
-            norm2: load_ln(&st, "duration.norm2", p)?,
-            out: load_linear(&st, "duration.out", p, 2)?,
+            conv1: l.conv("duration.conv1", c, p)?,
+            norm1: l.norm("duration.norm1", p)?,
+            conv2: l.conv("duration.conv2", p, p)?,
+            norm2: l.norm("duration.norm2", p)?,
+            out: l.linear("duration.out", p, 2)?,
         };
-        let frame_voices =
-            load_tensor_checked(&st, "frame_voices.weight", &[config.num_voices, c])?;
-        let frame_position = load_linear(&st, "frame_position", 3, c)?;
-        let prosody_stack = load_stack(&st, "prosody_stack", config.prosody_layers, &config)?;
-        let prosody_head = load_linear(&st, "prosody_head", c, 3)?;
-        let prosody_projection = load_linear(&st, "prosody_projection", 3, c)?;
-        let acoustic_stack = load_stack(&st, "acoustic_stack", config.acoustic_layers, &config)?;
-        let vocoder_harmonic = load_linear(&st, "vocoder.harmonic", c, HARMONIC_DIM)?;
-        let vocoder_noise = load_linear(&st, "vocoder.noise", c, NOISE_DIM)?;
+        let frame_voices = l.tensor("frame_voices.weight", &[config.num_voices, c])?;
+        let frame_position = l.linear("frame_position", 3, c)?;
+        let prosody_stack = l.stack("prosody_stack", config.prosody_layers, &config)?;
+        let prosody_head = l.linear("prosody_head", c, 3)?;
+        let prosody_projection = l.linear("prosody_projection", 3, c)?;
+        let acoustic_stack = l.stack("acoustic_stack", config.acoustic_layers, &config)?;
+        let vocoder_harmonic = l.linear("vocoder.harmonic", c, HARMONIC_DIM)?;
+        let vocoder_noise = l.linear("vocoder.noise", c, NOISE_DIM)?;
 
         Ok(Self {
             config,
+            isa,
             tokens,
             stress,
             voices,
@@ -354,6 +345,44 @@ impl ChibiTtsTeacher {
             return Err(TeacherError::InvalidInput(format!("invalid speed: {speed}")));
         }
 
+        match self.isa {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512 => {
+                #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx2,fma")]
+                fn run(
+                    teacher: &ChibiTtsTeacher,
+                    input: (&[u16], &[i8], u16, f32),
+                ) -> Result<TeacherCacheRecord, TeacherError> {
+                    teacher.forward::<true, 32, 12>(input)
+                }
+                // SAFETY: `Isa::available` detected the features.
+                unsafe { run(self, (token_ids, stress, voice_id, speed)) }
+            }
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => {
+                #[target_feature(enable = "avx2,fma")]
+                fn run(
+                    teacher: &ChibiTtsTeacher,
+                    input: (&[u16], &[i8], u16, f32),
+                ) -> Result<TeacherCacheRecord, TeacherError> {
+                    teacher.forward::<true, 16, 6>(input)
+                }
+                // SAFETY: as above.
+                unsafe { run(self, (token_ids, stress, voice_id, speed)) }
+            }
+            _ => self.forward::<{ cfg!(target_arch = "aarch64") }, 16, 6>((
+                token_ids, stress, voice_id, speed,
+            )),
+        }
+    }
+
+    /// The stages of the model, all compiled for the instructions of the caller.
+    #[inline(always)]
+    fn forward<const FMA: bool, const W: usize, const R: usize>(
+        &self,
+        (token_ids, stress, voice_id, speed): (&[u16], &[i8], u16, f32),
+    ) -> Result<TeacherCacheRecord, TeacherError> {
+        let n = token_ids.len();
         let c = self.config.channels;
         let voice_emb = &self.voices[voice_id as usize * c..(voice_id as usize + 1) * c];
 
@@ -376,17 +405,17 @@ impl ChibiTtsTeacher {
         }
 
         // 2. Encoder stack
-        let hidden = self.run_stack(&self.encoder, &x, n);
+        let hidden = self.run_stack::<FMA, W, R>(&self.encoder, &x, n);
 
         // 3. Duration prediction
-        let dur_logits = self.run_duration_predictor(&hidden, n);
+        let dur_logits = self.run_duration_predictor::<FMA, W, R>(&hidden, n);
         let max_log_dur = 401.0f32.ln();
         let mut durations = Vec::with_capacity(n);
         let mut total_frames = 0usize;
         for i in 0..n {
             let d0 = dur_logits[i * 2].clamp(0.0, max_log_dur);
             let d1 = dur_logits[i * 2 + 1];
-            let frames = (d0.exp_m1() / speed).round().max(1.0) as u16;
+            let frames = (d0.exp_m1() / speed).round_ties_even().max(1.0) as u16;
             let tid = token_ids[i];
             let present = is_chibi_phone(tid) || is_chibi_edge(tid) || d1 > 0.0;
             let dur = if present { frames } else { 0 };
@@ -430,15 +459,16 @@ impl ChibiTtsTeacher {
             }
         }
         let mut pos_proj = vec![0.0f32; total_frames * c];
-        linear_forward(&self.frame_position, &pos_feats, total_frames, &mut pos_proj);
+        self.frame_position.apply::<FMA, W, R>(&pos_feats, 3, &mut pos_proj);
         for i in 0..expanded.len() {
             expanded[i] += pos_proj[i];
         }
 
         // 5. Prosody stack -> prosody head -> vowel voicing override -> hard_prosody
-        let prosody_hidden = self.run_stack(&self.prosody_stack, &expanded, total_frames);
+        let prosody_hidden =
+            self.run_stack::<FMA, W, R>(&self.prosody_stack, &expanded, total_frames);
         let mut prosody = vec![0.0f32; total_frames * 3];
-        linear_forward(&self.prosody_head, &prosody_hidden, total_frames, &mut prosody);
+        self.prosody_head.apply::<FMA, W, R>(&prosody_hidden, c, &mut prosody);
 
         let mut hard_prosody = vec![0.0f32; total_frames * 3];
         for t in 0..total_frames {
@@ -455,17 +485,18 @@ impl ChibiTtsTeacher {
 
         // 6. Acoustic stack conditioned on prosody_projection(hard_prosody)
         let mut acoustic_in = vec![0.0f32; total_frames * c];
-        linear_forward(&self.prosody_projection, &hard_prosody, total_frames, &mut acoustic_in);
+        self.prosody_projection.apply::<FMA, W, R>(&hard_prosody, 3, &mut acoustic_in);
         for i in 0..acoustic_in.len() {
             acoustic_in[i] += prosody_hidden[i];
         }
-        let acoustic_hidden = self.run_stack(&self.acoustic_stack, &acoustic_in, total_frames);
+        let acoustic_hidden =
+            self.run_stack::<FMA, W, R>(&self.acoustic_stack, &acoustic_in, total_frames);
 
         // 7. Vocoder linear heads -> 135-dim acoustic frames
         let mut harmonic = vec![0.0f32; total_frames * HARMONIC_DIM];
         let mut noise = vec![0.0f32; total_frames * NOISE_DIM];
-        linear_forward(&self.vocoder_harmonic, &acoustic_hidden, total_frames, &mut harmonic);
-        linear_forward(&self.vocoder_noise, &acoustic_hidden, total_frames, &mut noise);
+        self.vocoder_harmonic.apply::<FMA, W, R>(&acoustic_hidden, c, &mut harmonic);
+        self.vocoder_noise.apply::<FMA, W, R>(&acoustic_hidden, c, &mut noise);
 
         let mut frames_135 = vec![0.0f32; total_frames * ACOUSTIC_DIM];
         for t in 0..total_frames {
@@ -486,226 +517,71 @@ impl ChibiTtsTeacher {
         })
     }
 
-    #[optimize(speed)]
-    fn run_duration_predictor(&self, hidden: &[f32], seq_len: usize) -> Vec<f32> {
-        let p = self.config.predictor_channels;
-        let mut h1 = vec![0.0f32; seq_len * p];
-        conv1d_forward(&self.duration.conv1, hidden, seq_len, &mut h1);
-        for v in &mut h1 {
-            *v = gelu_exact(*v);
+    #[inline(always)]
+    fn run_duration_predictor<const FMA: bool, const W: usize, const R: usize>(
+        &self,
+        hidden: &[f32],
+        seq_len: usize,
+    ) -> Vec<f32> {
+        let (c, p, d) = (self.config.channels, self.config.predictor_channels, &self.duration);
+        let mut x = hidden.to_vec();
+        for (conv, norm, width) in [(&d.conv1, &d.norm1, c), (&d.conv2, &d.norm2, p)] {
+            // A row of zeros on either side keeps the length.
+            let mut padded = vec![0.0f32; (seq_len + TAPS - 1) * width];
+            padded[TAPS / 2 * width..][..x.len()].copy_from_slice(&x);
+            let mut y = vec![0.0f32; seq_len * p];
+            conv.apply::<FMA, W, R>(&padded, width, &mut y);
+            gelu::<FMA>(&mut y);
+            x = vec![0.0f32; seq_len * p];
+            norm.apply::<FMA>(&y, &mut x);
         }
-        let mut n1 = vec![0.0f32; seq_len * p];
-        layer_norm_forward(&self.duration.norm1, &h1, seq_len, p, &mut n1);
-
-        let mut h2 = vec![0.0f32; seq_len * p];
-        conv1d_forward(&self.duration.conv2, &n1, seq_len, &mut h2);
-        for v in &mut h2 {
-            *v = gelu_exact(*v);
-        }
-        let mut n2 = vec![0.0f32; seq_len * p];
-        layer_norm_forward(&self.duration.norm2, &h2, seq_len, p, &mut n2);
-
         let mut out = vec![0.0f32; seq_len * 2];
-        linear_forward(&self.duration.out, &n2, seq_len, &mut out);
+        d.out.apply::<FMA, W, R>(&x, p, &mut out);
         out
     }
 
-    #[optimize(speed)]
-    fn run_stack(&self, stack: &TeacherStack, input: &[f32], seq_len: usize) -> Vec<f32> {
-        let c = self.config.channels;
-        let heads = self.config.heads;
+    #[inline(always)]
+    fn run_stack<const FMA: bool, const W: usize, const R: usize>(
+        &self,
+        stack: &Stack,
+        input: &[f32],
+        seq_len: usize,
+    ) -> Vec<f32> {
+        let (c, heads) = (self.config.channels, self.config.heads);
         let head_dim = c / heads;
-        let half = head_dim / 2;
-
-        // Build RoPE sin/cos tables `[seq_len, head_dim / 2]`
-        let mut inv_freq = vec![0.0f32; half];
-        for (k, slot) in inv_freq.iter_mut().enumerate() {
-            *slot = 1.0 / 10000.0f32.powf((2 * k) as f32 / (head_dim as f32));
-        }
-        let mut rope_cos = vec![0.0f32; seq_len * half];
-        let mut rope_sin = vec![0.0f32; seq_len * half];
-        for t in 0..seq_len {
-            let tf = t as f32;
-            for k in 0..half {
-                let angle = tf * inv_freq[k];
-                rope_cos[t * half + k] = angle.cos();
-                rope_sin[t * half + k] = angle.sin();
-            }
-        }
-
+        let turns = Turns::new(seq_len, head_dim);
         let mut x = input.to_vec();
         let mut normed = vec![0.0f32; seq_len * c];
         let mut qkv = vec![0.0f32; seq_len * 3 * c];
-        let mut attn_ctx = vec![0.0f32; seq_len * c];
-        let mut attn_proj = vec![0.0f32; seq_len * c];
-        let mut dw_out = vec![0.0f32; seq_len * c];
-        let mut ff_mid = vec![0.0f32; seq_len * self.config.feedforward];
-        let mut ff_out = vec![0.0f32; seq_len * c];
-        let mut scores = vec![0.0f32; seq_len * seq_len];
-        let [mut queries, mut keys, mut values, mut mixed] =
-            [(); 4].map(|()| vec![0.0f32; seq_len * head_dim]);
-        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut mixed = vec![0.0f32; seq_len * c];
+        let mut near = vec![0.0f32; CHUNK * c];
+        let mut wide = vec![0.0f32; CHUNK * self.config.feedforward];
 
         for blk in &stack.blocks {
-            // Self-attention with RoPE
-            layer_norm_forward(&blk.norm1, &x, seq_len, c, &mut normed);
-            linear_forward(&blk.qkv, &normed, seq_len, &mut qkv);
-
-            // Apply RoPE in-place to Q and K inside qkv `[seq_len, 3, heads, head_dim]`
-            for t in 0..seq_len {
-                let c_row = &rope_cos[t * half..(t + 1) * half];
-                let s_row = &rope_sin[t * half..(t + 1) * half];
-                let base_t = t * 3 * c;
-                for qk in 0..2 {
-                    let base_qk = base_t + qk * c;
-                    for h in 0..heads {
-                        let base_h = base_qk + h * head_dim;
-                        for k in 0..half {
-                            let a = qkv[base_h + 2 * k];
-                            let b = qkv[base_h + 2 * k + 1];
-                            let cs = c_row[k];
-                            let sn = s_row[k];
-                            qkv[base_h + 2 * k] = a * cs - b * sn;
-                            qkv[base_h + 2 * k + 1] = a * sn + b * cs;
-                        }
-                    }
-                }
+            blk.norm1.apply::<FMA>(&x, &mut normed);
+            blk.qkv.apply::<FMA, W, R>(&normed, c, &mut qkv);
+            turns.apply::<FMA>(&mut qkv, 3 * c, 2 * heads, head_dim / 2);
+            attention::<FMA, W, R>(&qkv, &mut mixed, heads, head_dim);
+            blk.attn_out.apply::<FMA, W, R>(&mixed, c, &mut normed);
+            for (x, y) in x.iter_mut().zip(&normed) {
+                *x += y;
             }
 
-            for h in 0..heads {
-                // One head's queries (scaled), keys and values, each `[seq_len, head_dim]`.
-                for t in 0..seq_len {
-                    let row = &qkv[t * 3 * c..(t + 1) * 3 * c];
-                    let to = t * head_dim..(t + 1) * head_dim;
-                    let from = |part: usize| &row[part * c + h * head_dim..][..head_dim];
-                    for (q, v) in queries[to.clone()].iter_mut().zip(from(0)) {
-                        *q = v * scale;
-                    }
-                    keys[to.clone()].copy_from_slice(from(1));
-                    values[to].copy_from_slice(from(2));
-                }
-                let (n, d, by_rows) = (seq_len, head_dim, Layout::Rows);
-                scores.fill(0.0);
-                gemm_add(&queries, by_rows, &keys, Layout::Columns, n, d, n, &mut scores);
-                scores.chunks_exact_mut(n).for_each(softmax);
-                mixed.fill(0.0);
-                gemm_add(&scores, by_rows, &values, by_rows, n, n, d, &mut mixed);
-                for (to, from) in attn_ctx.chunks_exact_mut(c).zip(mixed.chunks_exact(d)) {
-                    to[h * d..(h + 1) * d].copy_from_slice(from);
-                }
-            }
-
-            linear_forward(&blk.attn_out, &attn_ctx, seq_len, &mut attn_proj);
-            for i in 0..x.len() {
-                x[i] += attn_proj[i];
-            }
-
-            // Depthwise Conv1d + GELU FFN
-            layer_norm_forward(&blk.norm2, &x, seq_len, c, &mut normed);
-            dw_conv_forward(&blk.depthwise, &normed, seq_len, &mut dw_out);
-            linear_forward(&blk.expand, &dw_out, seq_len, &mut ff_mid);
-            for v in &mut ff_mid {
-                *v = gelu_exact(*v);
-            }
-            linear_forward(&blk.project, &ff_mid, seq_len, &mut ff_out);
-            for i in 0..x.len() {
-                x[i] += ff_out[i];
-            }
-        }
-
-        let mut out = vec![0.0f32; seq_len * c];
-        layer_norm_forward(&stack.norm, &x, seq_len, c, &mut out);
-        out
-    }
-}
-
-/// Exact GELU `0.5 * x * (1 + erf(x / sqrt(2)))` using Abramowitz & Stegun 7.1.26 (`|err| < 1.5e-7`).
-#[inline]
-fn gelu_exact(x: f32) -> f32 {
-    const INV_SQRT_2: f32 = core::f32::consts::FRAC_1_SQRT_2;
-    0.5 * x * (1.0 + erff_approx(x * INV_SQRT_2))
-}
-
-#[inline]
-fn erff_approx(x: f32) -> f32 {
-    let sign = if x < 0.0 { -1.0f32 } else { 1.0f32 };
-    let ax = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * ax);
-    let poly = t
-        * (0.254_829_6
-            + t * (-0.284_496_72 + t * (1.421_413_8 + t * (-1.453_152_1 + t * 1.061_405_4))));
-    sign * (1.0 - poly * (-ax * ax).exp())
-}
-
-#[optimize(speed)]
-fn layer_norm_forward(
-    ln: &LayerNormWeights,
-    x: &[f32],
-    seq_len: usize,
-    dim: usize,
-    out: &mut [f32],
-) {
-    let inv_d = 1.0 / (dim as f32);
-    for t in 0..seq_len {
-        let xr = &x[t * dim..(t + 1) * dim];
-        let yr = &mut out[t * dim..(t + 1) * dim];
-        let mean = xr.iter().copied().sum::<f32>() * inv_d;
-        let var = xr.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() * inv_d;
-        let inv_std = 1.0 / (var + 1e-5).sqrt();
-        for c in 0..dim {
-            yr[c] = (xr[c] - mean) * inv_std * ln.weight[c] + ln.bias[c];
-        }
-    }
-}
-
-fn linear_forward(lin: &LinearWeights, x: &[f32], rows: usize, out: &mut [f32]) {
-    let (k, n) = (lin.in_dim, lin.out_dim);
-    out.chunks_exact_mut(n).for_each(|row| row.copy_from_slice(&lin.bias));
-    gemm_add(x, Layout::Rows, &lin.weight, Layout::Columns, rows, k, n, out);
-}
-
-#[optimize(speed)]
-fn dw_conv_forward(dw: &DepthwiseConvWeights, x: &[f32], seq_len: usize, out: &mut [f32]) {
-    let c = dw.channels;
-    let pad = (dw.kernel / 2) as isize;
-    for t in 0..seq_len {
-        let yt = &mut out[t * c..(t + 1) * c];
-        yt.copy_from_slice(&dw.bias);
-        for k in 0..dw.kernel {
-            let src_t = t as isize + k as isize - pad;
-            if src_t >= 0 && (src_t as usize) < seq_len {
-                let xs = &x[src_t as usize * c..(src_t as usize + 1) * c];
-                let wk = &dw.weight_kc[k * c..(k + 1) * c];
-                for ch in 0..c {
-                    yt[ch] += xs[ch] * wk[ch];
+            blk.norm2.apply::<FMA>(&x, &mut normed);
+            for (i, x) in x.chunks_mut(CHUNK * c).enumerate() {
+                let near = &mut near[..x.len()];
+                let wide = &mut wide[..x.len() / c * self.config.feedforward];
+                blk.depthwise.apply::<FMA>(&normed, i * CHUNK, near);
+                blk.expand.apply::<FMA, W, R>(near, c, wide);
+                gelu::<FMA>(wide);
+                blk.project.apply::<FMA, W, R>(wide, self.config.feedforward, near);
+                for (x, y) in x.iter_mut().zip(near) {
+                    *x += *y;
                 }
             }
         }
-    }
-}
-
-#[optimize(speed)]
-fn conv1d_forward(conv: &Conv1dWeights, x: &[f32], seq_len: usize, out: &mut [f32]) {
-    let in_c = conv.in_ch;
-    let out_c = conv.out_ch;
-    let k = conv.kernel;
-    let pad = (k / 2) as isize;
-    for t in 0..seq_len {
-        let yt = &mut out[t * out_c..(t + 1) * out_c];
-        for o in 0..out_c {
-            let mut acc = conv.bias[o];
-            let w_o = &conv.weight[o * in_c * k..(o + 1) * in_c * k];
-            for tap in 0..k {
-                let src_t = t as isize + tap as isize - pad;
-                if src_t >= 0 && (src_t as usize) < seq_len {
-                    let xs = &x[src_t as usize * in_c..(src_t as usize + 1) * in_c];
-                    for ic in 0..in_c {
-                        acc += xs[ic] * w_o[ic * k + tap];
-                    }
-                }
-            }
-            yt[o] = acc;
-        }
+        stack.norm.apply::<FMA>(&x, &mut normed);
+        normed
     }
 }
 
@@ -1211,6 +1087,16 @@ mod tests {
         let rec = teacher
             .synthesize_features(&ids, &stress, 0, 1.0)
             .expect("teacher inference should succeed");
+        for isa in Isa::available() {
+            let other = ChibiTtsTeacher::for_isa(&bytes, cfg, isa).unwrap();
+            let other = other.synthesize_features(&ids, &stress, 0, 1.0).unwrap();
+            assert_eq!(other.durations, rec.durations);
+            // Fused multiply-add gives the same bits at every width; the base target may lack it.
+            let close = if isa == Isa::Base { 1e-4 } else { 0.0 };
+            for (a, b) in other.frames_135.iter().zip(&rec.frames_135) {
+                assert!((a - b).abs() <= close, "{isa:?}: {a} != {b}");
+            }
+        }
         assert_eq!(rec.token_ids, ids);
         assert_eq!(rec.durations.len(), ids.len());
         let expected_frames: usize = rec.durations.iter().map(|&d| d as usize).sum();
