@@ -1,4 +1,4 @@
-# ADR-0011: wgpu による GPU 学習エンジンの試作 (`karikari-train-gpu`)
+# ADR-0014: wgpu による GPU 学習エンジンの試作 (`karikari-train-gpu`)
 
 - **Status**: Proposed（実機の GPU での計測待ち）
 - **Date**: 2026-12-27
