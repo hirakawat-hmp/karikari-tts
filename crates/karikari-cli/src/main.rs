@@ -39,7 +39,7 @@ fn print_help() {
          \x20 karikari ablate --cache <kktc> [--suite all|iso-width|iso-100k|iso-150k] [--epochs N] [--batch N] [--threads N] [--save-dir <dir>]\n\
          \x20                                                Run Phase 2 pure-Rust architecture ablation\n\
          \x20 karikari train-kkts --cache <train.kktc> --eval-cache <validation.kktc> --out <f16.kkts> [--out-i8 <i8.kkts>] [--dict <kkgd>]\n\
-         \x20                 [--arch bi|causal] [--channels N] [--hidden N] [--loops N] [--blocks N] [--epochs N] [--dur-epochs N] [--batch N] [--lr X] [--threads N]\n\
+         \x20                 [--arch bi|causal] [--channels N] [--hidden N] [--loops N] [--blocks N] [--epochs N] [--dur-epochs N] [--batch N] [--lr X] [--threads N] [--checkpoint file]\n\
          \x20                                                Train the acoustic and duration models and export .kkts\n\
          \x20 karikari build-dict --lexicon <lexicon.tsv> --out <kkgd>\n\
          \x20                                                Pack a G2P dictionary\n\
@@ -656,8 +656,15 @@ fn run_ablate(args: &[String]) -> ExitCode {
     println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
 
     for (label, cfg) in configs {
-        let (mut model, res) =
-            run_ablation_experiment(label, cfg, &train_samples, &eval_samples, train_cfg, &loss_w);
+        let (mut model, res) = run_ablation_experiment(
+            label,
+            cfg,
+            &train_samples,
+            &eval_samples,
+            train_cfg,
+            &loss_w,
+            None,
+        );
         let ov = res.final_eval.overall;
         println!(
             "| {label} | {} | {:.1} KB | {:.1} KB | {:.4} | {:.2} | {:.2} | {:.1} | {:.1} | {:.1} | {:.1} | {:.4} | {:.1}s |",
@@ -892,6 +899,7 @@ fn train_kkts(flags: &Flags) -> Result<(), String> {
         &eval_ac,
         train_cfg,
         &loss_w,
+        flags.get("--checkpoint").map(Path::new),
     );
     let ov = ac_res.final_eval.overall;
     println!(
@@ -1144,6 +1152,7 @@ fn main() -> ExitCode {
                 "--batch",
                 "--lr",
                 "--threads",
+                "--checkpoint",
             ],
             train_kkts,
         ),
