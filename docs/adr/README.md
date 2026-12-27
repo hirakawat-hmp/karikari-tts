@@ -17,6 +17,7 @@
 | [0009](0009-dictionary-lattice-g2p.md) | 6 万語の圧縮辞書とラティス探索による日本語 G2P (`KKGD` v2) | Accepted |
 | [0010](0010-corpus-distillation-and-perceptual-loss.md) | 読みつきコーパスからの蒸留と、耳に合わせた損失 | Accepted |
 | [0011](0011-fast-teacher-inference.md) | 教師の推論を、元の重みと計算のまま速くする | Proposed |
+| [0013](0013-training-on-github-actions.md) | 声のモデルの学習を GitHub Actions で回す | Proposed |
 
 ## 運用ルール
 
