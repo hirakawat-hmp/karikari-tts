@@ -24,10 +24,12 @@
 |---|---:|---|
 | 声のモデル | 130 KB | 2つの声、yamato と mio を収録しています（[ADR-0015](docs/adr/0015-voice-weights-v0.2.0.md)） |
 | 読みの辞書 | 295 KB | 約6万語を収録しています（[ADR-0009](docs/adr/0009-dictionary-lattice-g2p.md)） |
-| プログラム（WASM） | 144 KB | ボコーダーと読みのルールを含みます |
+| プログラム（WASM） | 150 KB | ボコーダーと読みのルールを含みます。2023年3月以降のブラウザで動きます（Chrome 91、Firefox 89、Safari 16.4 以降） |
 | 小さな読みモデル | 160 KB 以下の予定 | 計画中です。辞書にない言葉や、文脈で読みが変わる漢字を補います（[ADR-0005](docs/adr/0005-japanese-g2p-architecture.md)） |
 
-今ある3つを合わせて 569 KB です。声のモデルと読みの辞書は、1つのファイル [`assets/ja.kkts`](assets/ja.kkts)（425 KB）にまとまっています。容量は圧縮前の値で、2026-12-27 時点のものです。もとにしたソフトとデータのライセンスは [NOTICE](NOTICE) にあります。
+今ある3つを合わせて 575 KB です。声のモデルと読みの辞書は、1つのファイル [`assets/ja.kkts`](assets/ja.kkts)（425 KB）にまとまっています。容量は圧縮前の値で、2026-12-27 時点のものです。もとにしたソフトとデータのライセンスは [NOTICE](NOTICE) にあります。
+
+10秒の音声を作る時間は、Apple M5 Pro の1スレッドで約29ミリ秒、同じ機械の WASM（Node.js 26）で約44ミリ秒です（[ADR-0016](docs/adr/0016-integer-kernels-and-simd-math.md)）。
 
 ## 音声の見本
 
