@@ -11,6 +11,24 @@
 - **Rust 1.101.0 + Blood-Rust Relay 最適化**: 関数単位の `#[optimize(size)]` / `#[optimize(speed)]` を使い分け、プロファイル上位の計算カーネルは `tools/relay/` を使ったクリーンルームのリレー式リライト（最終成果物は 100% 純 Rust）で限界まで速くします。
 - **マルチエージェント協業**: Antigravity / Claude / Grok bot / Codex が [`AGENTS.md`](AGENTS.md) と [`docs/adr/`](docs/adr/) を共通仕様として協調開発します。
 
+## 構成
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/images/overview-dark.svg">
+  <img alt="karikari-tts の構成図。声のモデルは chibi-tts をお手本に学習し、ボコーダーは chibi-tts の仕組みを受け継いでいる。読みの辞書は、pyopenjtalk-plus の語と例文の統計から作った。声のモデル、ボコーダー、読みの辞書、読みのルールを組み合わせて karikari-tts にしている。小さな読みモデルは計画中" src=".github/images/overview-light.svg" width="100%">
+</picture>
+
+文章の読みとアクセントは、辞書とルールで決めます。その読みから声のモデルが音の長さ、高さ、音色を決め、ボコーダーが声の波形を作ります。chibi-tts や pyopenjtalk-plus は開発のときだけ使うもので、音声を合成するときには必要ありません。
+
+| 部品 | 容量 | 状態 |
+|---|---:|---|
+| 声のモデル | 約80 KB | 教師データを増やして学習し直しています。構成と容量は変わることがあります（[ADR-0007](docs/adr/0007-kkts-bundle-and-e2e-engine-verification.md)） |
+| 読みの辞書 | 295 KB | 約6万語を収録しています |
+| プログラム（WASM） | 約141 KB | ボコーダーと読みのルールを含みます |
+| 小さな読みモデル | 160 KB 以下の予定 | 計画中です。辞書にない言葉や、文脈で読みが変わる漢字を補います（[ADR-0005](docs/adr/0005-japanese-g2p-architecture.md)） |
+
+容量は圧縮前の値で、2026-12-27 時点のものです。もとにしたソフトとデータのライセンスは [NOTICE](NOTICE) にあります。
+
 ## ワークスペース構成
 
 | パス | 役割 |

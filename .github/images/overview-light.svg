@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 716" fill="none" role="img" aria-label="karikari-tts の構成図。chibi-tts をお手本に声のモデルを学習し、波形の作り方を受け継ぎ、読みの辞書とルールを合わせて1つにしている" font-family="'Hiragino Sans','Yu Gothic','Noto Sans JP','Noto Sans CJK JP',sans-serif">
+<defs>
+<marker id="solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#3d4650"/></marker>
+<marker id="teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#1a7f7a"/></marker>
+</defs>
+<text x="20" y="34" font-size="18" font-weight="700" fill="#1f3a5f" text-anchor="start">声を作る部分</text>
+<rect x="20" y="54" width="220" height="88" rx="5" fill="#ffffff" stroke="#b7bec7" stroke-width="1.5"/>
+<text x="130.0" y="84" font-size="20" font-weight="700" fill="#1f2328" text-anchor="middle">tiny-voca</text>
+<text x="130.0" y="108" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="middle">英語の読み上げソフト</text>
+<text x="130.0" y="129" font-size="13.5" font-weight="400" fill="#59636e" text-anchor="middle">コードのもと</text>
+<rect x="20" y="158" width="220" height="88" rx="5" fill="#ffffff" stroke="#b7bec7" stroke-width="1.5"/>
+<text x="130.0" y="188" font-size="20" font-weight="700" fill="#1f2328" text-anchor="middle">Irodori-TTS</text>
+<text x="130.0" y="212" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="middle">日本語の読み上げソフト</text>
+<text x="130.0" y="233" font-size="13.5" font-weight="400" fill="#59636e" text-anchor="middle">声のお手本</text>
+<rect x="296" y="106" width="220" height="88" rx="5" fill="#ffffff" stroke="#b7bec7" stroke-width="1.5"/>
+<text x="406.0" y="136" font-size="20" font-weight="700" fill="#1f2328" text-anchor="middle">chibi-tts</text>
+<text x="406.0" y="160" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="middle">日本語の読み上げソフト</text>
+<text x="406.0" y="181" font-size="13.5" font-weight="400" fill="#59636e" text-anchor="middle">4.53M params</text>
+<rect x="572" y="54" width="232" height="88" rx="5" fill="#e7eef8" stroke="#1f3a5f" stroke-width="2"/>
+<text x="688.0" y="84" font-size="20" font-weight="700" fill="#1f2328" text-anchor="middle">声のモデル</text>
+<text x="688.0" y="108" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="middle">音の長さ、高さ、音色を決める</text>
+<text x="688.0" y="129" font-size="13.5" font-weight="400" fill="#59636e" text-anchor="middle">重みは1.58ビットが中心</text>
+<rect x="572" y="158" width="232" height="88" rx="5" fill="#e7eef8" stroke="#1f3a5f" stroke-width="2"/>
+<text x="688.0" y="188" font-size="20" font-weight="700" fill="#1f2328" text-anchor="middle">ボコーダー</text>
+<text x="688.0" y="212" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="middle">声の波形を作る</text>
+<text x="688.0" y="233" font-size="13.5" font-weight="400" fill="#59636e" text-anchor="middle">計算だけで作り、学習はしない</text>
+<path d="M240 98C268.0 98 268.0 138 296 138" stroke="#3d4650" stroke-width="2" marker-end="url(#solid)"/>
+<path d="M240 202C268.0 202 268.0 162 296 162" stroke="#1a7f7a" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#teal)"/>
+<path d="M516 138C544.0 138 544.0 98 572 98" stroke="#1a7f7a" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#teal)"/>
+<path d="M516 162C544.0 162 544.0 202 572 202" stroke="#3d4650" stroke-width="2" marker-end="url(#solid)"/>
+<path d="M20 272H804" stroke="#b7bec7"/>
+<text x="20" y="308" font-size="18" font-weight="700" fill="#1f3a5f" text-anchor="start">文字の読み方を決める部分</text>
+<rect x="296" y="328" width="220" height="88" rx="5" fill="#ffffff" stroke="#b7bec7" stroke-width="1.5"/>
+<text x="406.0" y="358" font-size="20" font-weight="700" fill="#1f2328" text-anchor="middle">例文</text>
+<text x="406.0" y="382" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="middle">Tatoeba、Wikipedia など</text>
+<text x="406.0" y="403" font-size="13.5" font-weight="400" fill="#59636e" text-anchor="middle">言葉の使われ方を数える</text>
+<rect x="20" y="432" width="220" height="88" rx="5" fill="#ffffff" stroke="#b7bec7" stroke-width="1.5"/>
+<text x="130.0" y="462" font-size="20" font-weight="700" fill="#1f2328" text-anchor="middle">NAIST-jdic・UniDic</text>
+<text x="130.0" y="486" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="middle">日本語の辞書</text>
+<text x="130.0" y="507" font-size="13.5" font-weight="400" fill="#59636e" text-anchor="middle">読みとアクセント</text>
+<rect x="296" y="432" width="220" height="88" rx="5" fill="#ffffff" stroke="#b7bec7" stroke-width="1.5"/>
+<text x="406.0" y="462" font-size="20" font-weight="700" fill="#1f2328" text-anchor="middle">pyopenjtalk-plus</text>
+<text x="406.0" y="486" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="middle">漢字の読みを調べるソフト</text>
+<text x="406.0" y="507" font-size="13.5" font-weight="400" fill="#59636e" text-anchor="middle">pyopenjtalk の派生版</text>
+<rect x="572" y="328" width="232" height="88" rx="5" fill="#e7eef8" stroke="#1f3a5f" stroke-width="2"/>
+<text x="688.0" y="358" font-size="20" font-weight="700" fill="#1f2328" text-anchor="middle">読みの辞書</text>
+<text x="688.0" y="382" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="middle">言葉の読みとアクセント</text>
+<text x="688.0" y="403" font-size="13.5" font-weight="400" fill="#59636e" text-anchor="middle">約6万語・295 KB</text>
+<rect x="572" y="432" width="232" height="88" rx="5" fill="#e7eef8" stroke="#1f3a5f" stroke-width="2"/>
+<text x="688.0" y="462" font-size="20" font-weight="700" fill="#1f2328" text-anchor="middle">読みのルール</text>
+<text x="688.0" y="486" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="middle">数や日付を読む</text>
+<text x="688.0" y="507" font-size="13.5" font-weight="400" fill="#59636e" text-anchor="middle">アクセントのつながりも決める</text>
+<rect x="572" y="536" width="232" height="88" rx="5" fill="none" stroke="#b7bec7" stroke-width="1.5" stroke-dasharray="3 5"/>
+<text x="688.0" y="566" font-size="20" font-weight="700" fill="#59636e" text-anchor="middle">小さな読みモデル</text>
+<text x="688.0" y="590" font-size="14.5" font-weight="400" fill="#59636e" text-anchor="middle">辞書にない言葉などを読む</text>
+<text x="688.0" y="611" font-size="13.5" font-weight="400" fill="#59636e" text-anchor="middle">計画中・160 KB 以下の予定</text>
+<path d="M516 372C544.0 372 544.0 360 572 360" stroke="#1a7f7a" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#teal)"/>
+<path d="M240 476C268.0 476 268.0 476 296 476" stroke="#3d4650" stroke-width="2" marker-end="url(#solid)"/>
+<path d="M516 464C544.0 464 544.0 388 572 388" stroke="#3d4650" stroke-width="2" marker-end="url(#solid)"/>
+<path d="M516 484C544.0 484 544.0 476 572 476" stroke="#3d4650" stroke-width="2" marker-end="url(#solid)"/>
+<path d="M804 98H840" stroke="#1f3a5f" stroke-width="5"/>
+<path d="M804 202H840" stroke="#1f3a5f" stroke-width="5"/>
+<path d="M804 372H840" stroke="#1f3a5f" stroke-width="5"/>
+<path d="M804 476H840" stroke="#1f3a5f" stroke-width="5"/>
+<path d="M840 95.5V478.5M840 287H872" stroke="#1f3a5f" stroke-width="5"/>
+<rect x="872" y="232" width="150" height="110" rx="5" fill="#1f3a5f"/>
+<text x="947" y="276" font-size="21" font-weight="700" fill="#ffffff" text-anchor="middle">karikari-tts</text>
+<text x="947" y="304" font-size="14.5" font-weight="400" fill="#ffffff" text-anchor="middle">全部で1 MB 未満</text>
+<path d="M20 648H1020" stroke="#b7bec7"/>
+<path d="M20 672H70" stroke="#3d4650" stroke-width="2" marker-end="url(#solid)"/>
+<text x="86" y="677" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="start">仕組みやデータを受け継いだ</text>
+<path d="M20 702H70" stroke="#1a7f7a" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#teal)"/>
+<text x="86" y="707" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="start">お手本やデータから学習した</text>
+<path d="M340 672H390" stroke="#1f3a5f" stroke-width="5"/>
+<text x="406" y="677" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="start">1つに組み合わせた</text>
+<rect x="341" y="692" width="48" height="20" rx="4" fill="#e7eef8" stroke="#1f3a5f" stroke-width="2"/>
+<text x="406" y="707" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="start">このプロジェクトで作ったもの</text>
+<rect x="661" y="662" width="48" height="20" rx="4" stroke="#b7bec7" stroke-width="1.5" stroke-dasharray="3 5"/>
+<text x="726" y="677" font-size="14.5" font-weight="400" fill="#1f2328" text-anchor="start">計画中で、まだ作っていないもの</text>
+</svg>
