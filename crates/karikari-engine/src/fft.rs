@@ -80,7 +80,8 @@ impl Mul for Complex {
 pub struct Radix2Fft {
     n: usize,
     bit_rev: Vec<usize>,
-    /// Forward twiddles `W_n^k = exp(-i * 2*pi*k / n)` for `k in 0..n/2`.
+    /// Forward twiddles `W_len^k = exp(-i * 2*pi*k / len)` for `k in 0..len/2`, of each stage from
+    /// `len = 4` one after another, so that a stage reads them in order.
     twiddles: Vec<Complex>,
 }
 
@@ -95,13 +96,14 @@ impl Radix2Fft {
             *slot = i.reverse_bits() >> (usize::BITS - log_n);
         }
 
-        let half = n / 2;
-        let mut twiddles = Vec::with_capacity(half);
-        let inv_n = 1.0f32 / (n as f32);
-        for k in 0..half {
-            let angle = -TAU * (k as f32) * inv_n;
-            let (s, c) = sincosf(angle);
-            twiddles.push(Complex::new(c, s));
+        let mut twiddles = Vec::with_capacity(n);
+        let mut len = 4usize;
+        while len <= n {
+            for k in 0..len / 2 {
+                let (s, c) = sincosf(-TAU * k as f32 / len as f32);
+                twiddles.push(Complex::new(c, s));
+            }
+            len <<= 1;
         }
 
         Self { n, bit_rev, twiddles }
@@ -120,14 +122,14 @@ impl Radix2Fft {
     /// Computes the in-place forward complex DFT (`X[k] = sum_n x[n] exp(-i 2pi k n / N)`).
     #[optimize(speed)]
     pub fn fft(&self, buf: &mut [Complex]) {
-        self.transform(buf, false);
+        self.transform::<false>(buf);
     }
 
     /// Computes the in-place normalized inverse complex DFT
     /// (`x[n] = (1/N) sum_k X[k] exp(+i 2pi k n / N)`).
     #[optimize(speed)]
     pub fn ifft(&self, buf: &mut [Complex]) {
-        self.transform(buf, true);
+        self.transform::<true>(buf);
         let inv_n = 1.0f32 / (self.n as f32);
         for v in buf.iter_mut() {
             v.re *= inv_n;
@@ -136,7 +138,7 @@ impl Radix2Fft {
     }
 
     #[optimize(speed)]
-    fn transform(&self, buf: &mut [Complex], inverse: bool) {
+    fn transform<const INVERSE: bool>(&self, buf: &mut [Complex]) {
         let n = self.n;
         assert_eq!(buf.len(), n, "FFT buffer length mismatch");
 
@@ -146,24 +148,34 @@ impl Radix2Fft {
             }
         }
 
-        let mut len = 2usize;
-        while len <= n {
-            let half = len / 2;
-            let step = n / len;
-            let mut start = 0usize;
-            while start < n {
-                for j in 0..half {
-                    let tw = self.twiddles[j * step];
-                    let w = if inverse { tw.conj() } else { tw };
-                    let u = buf[start + j];
-                    let v = buf[start + j + half] * w;
-                    buf[start + j] = u + v;
-                    buf[start + j + half] = u - v;
-                }
-                start += len;
-            }
-            len <<= 1;
+        for pair in buf.as_chunks_mut::<2>().0 {
+            *pair = [pair[0] + pair[1], pair[0] - pair[1]];
         }
+        let mut twiddles = &self.twiddles[..];
+        let mut half = 2usize;
+        while half < n {
+            let (stage, rest) = twiddles.split_at(half);
+            for block in buf.chunks_exact_mut(2 * half) {
+                let (low, high) = block.split_at_mut(half);
+                butterflies::<INVERSE>(low, high, stage);
+            }
+            twiddles = rest;
+            half *= 2;
+        }
+    }
+}
+
+#[inline(never)]
+#[optimize(speed)]
+fn butterflies<const INVERSE: bool>(
+    low: &mut [Complex],
+    high: &mut [Complex],
+    twiddles: &[Complex],
+) {
+    for ((low, high), w) in low.iter_mut().zip(high).zip(twiddles) {
+        let w = if INVERSE { w.conj() } else { *w };
+        let (u, v) = (*low, *high * w);
+        (*low, *high) = (u + v, u - v);
     }
 }
 

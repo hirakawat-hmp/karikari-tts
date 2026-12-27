@@ -10,7 +10,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::f32::consts::{PI, SQRT_2, TAU};
+use core::f32::consts::{PI, TAU};
 
 use karikari_core::{
     ACOUSTIC_DIM, CEP_ANTI, CEP_CAUSAL, F0_MAX, F0_MIN, HARMONIC_DIM, HARMONIC_LIMIT,
@@ -19,7 +19,7 @@ use karikari_core::{
 };
 
 use crate::fft::{Complex, RealFft};
-use crate::math::{cosf, expf, floorf, lnf, roundf, sincosf, sinf, sqrtf};
+use crate::math::{cosf, exp_lane, expf, ln_lane, lnf, sincos_lane, sqrt_lane};
 
 /// Fixed-point phase accumulator resolution (`1 << 24 = 16,777,216` steps per cycle).
 pub const PHASE_STEPS: u32 = 1 << 24;
@@ -104,63 +104,94 @@ pub fn pulse_train(f0_hz: &[f32], sample_rate: f32, hop: usize, harmonic_limit: 
     let mut out = vec![0.0f32; total_samples];
     let inv_sr = 1.0f32 / sample_rate;
     let inv_hop = 1.0f32 / (hop as f32);
-    let inv_phase_steps = 1.0f32 / (PHASE_STEPS as f32);
-    let phase_steps_f = PHASE_STEPS as f32;
 
     let mut phase_acc: u32 = 0;
+    let (mut harmonics, mut phases) = (vec![0.0f32; hop], vec![0u32; hop]);
 
-    for t in 0..num_frames {
+    for (t, frame) in out.chunks_exact_mut(hop).enumerate() {
         let f0_start = f0_hz[t];
         let f0_end = if t + 1 < num_frames { f0_hz[t + 1] } else { f0_start };
 
-        if !f0_start.is_finite() || f0_start <= 0.0 {
+        if !f0_start.is_finite() || f0_start <= 0.0 || harmonic_limit <= 0.0 {
             continue;
         }
 
-        let log_start = lnf(f0_start);
+        let log_start = lnf(f0_start * inv_sr);
         let log_step = if f0_end.is_finite() && f0_end > 0.0 {
-            (lnf(f0_end) - log_start) * inv_hop
+            (lnf(f0_end * inv_sr) - log_start) * inv_hop
         } else {
             0.0
         };
 
-        let base = t * hop;
-        for i in 0..hop {
-            let f0 = expf(log_start + (i as f32) * log_step);
-            let freq = f0 * inv_sr;
-            if freq <= 0.0 || harmonic_limit <= 0.0 {
-                continue;
-            }
-
-            let phase = (phase_acc as f32) * inv_phase_steps;
-            let theta = TAU * phase;
-
-            let harmonics = harmonic_limit / freq;
-            let sample = if harmonics >= 1.0 {
-                let n = floorf(harmonics);
-                let frac = harmonics - n;
-                let half_theta = PI * phase;
-                let denom = sinf(half_theta);
-                let dirichlet = if denom.abs() < 1e-6 {
-                    n
-                } else {
-                    0.5 * (sinf((n + 0.5) * theta) / denom - 1.0)
-                };
-                let top = frac * cosf((n + 1.0) * theta);
-                (dirichlet + top) * sqrtf(2.0 / harmonics)
-            } else {
-                harmonics * cosf(theta) * SQRT_2
-            };
-
-            out[base + i] = sample;
-
-            let step = roundf(freq * phase_steps_f);
-            let step_u32 = if step > 0.0 { step as u32 } else { 0 };
-            phase_acc = phase_acc.wrapping_add(step_u32) & PHASE_MASK;
+        pulse_steps(log_start, log_step, harmonic_limit, &mut harmonics, &mut phases);
+        for phase in &mut phases {
+            let step = *phase;
+            *phase = phase_acc;
+            phase_acc = phase_acc.wrapping_add(step) & PHASE_MASK;
         }
+        pulse_frame(&harmonics, &phases, frame);
     }
 
     out
+}
+
+/// The number of harmonics below the limit, and the phase step, of each sample of a frame.
+#[inline(never)]
+#[optimize(speed)]
+fn pulse_steps(
+    log_start: f32,
+    log_step: f32,
+    limit: f32,
+    harmonics: &mut [f32],
+    steps: &mut [u32],
+) {
+    for ((h, step), i) in harmonics.iter_mut().zip(steps).zip(0i32..) {
+        let freq = exp_lane(log_start + i as f32 * log_step);
+        *h = limit / freq;
+        // Frequencies stop at half the sample rate, where a step is `2^23`.
+        *step = lane_to_u32(freq * PHASE_STEPS as f32);
+    }
+}
+
+/// The nearest integer to `x`, which is at least 0 and at most `2^23`.
+#[inline(always)]
+fn lane_to_u32(x: f32) -> u32 {
+    let x = if x > 8_388_607.0 { 8_388_607.0 } else { x };
+    (x + 8_388_608.0).to_bits() & 0x007f_ffff
+}
+
+#[inline(never)]
+#[optimize(speed)]
+fn pulse_frame(harmonics: &[f32], phases: &[u32], out: &mut [f32]) {
+    // Angles are in half steps of the phase, where a cycle has `2^25`, so that the high harmonics
+    // wrap around without a rounding error.
+    const HALF_STEP: f32 = PI / PHASE_STEPS as f32;
+    let cos = |half_steps: u32| {
+        let wrapped = (half_steps << 7) as i32 >> 7;
+        sincos_lane(wrapped as f32 * HALF_STEP).1
+    };
+    // Folded into the quarters around 0, because the ratio of two sines near a pulse needs both
+    // to be precise relative to their small size.
+    let sin = |half_steps: u32| {
+        const HALF_CYCLE: i32 = PHASE_STEPS as i32;
+        let wrapped = (half_steps << 7) as i32 >> 7;
+        let folded = if wrapped > HALF_CYCLE / 2 { HALF_CYCLE - wrapped } else { wrapped };
+        let folded = if wrapped < -HALF_CYCLE / 2 { -HALF_CYCLE - wrapped } else { folded };
+        sincos_lane(folded as f32 * HALF_STEP).0
+    };
+    for ((y, &h), &phase) in out.iter_mut().zip(harmonics).zip(phases) {
+        let below = if h > 0.5 { h - 0.5 } else { 0.0 };
+        // For a whole `h` this can be `h - 1`, and then the fade below adds the last one in full.
+        let n = lane_to_u32(below);
+        let whole = n as i32 as f32;
+        let denom = sin(phase);
+        let numer = sin(phase.wrapping_mul(2 * n + 1));
+        let top = cos(phase.wrapping_mul(2 * n + 2));
+        let near_zero = denom.abs() < 1e-7;
+        let dirichlet = 0.5 * (numer / if near_zero { 1.0 } else { denom } - 1.0);
+        let dirichlet = if near_zero { whole } else { dirichlet };
+        *y = (dirichlet + (h - whole) * top) * sqrt_lane(2.0 / if h > 1.0 { h } else { 1.0 });
+    }
 }
 
 /// Deterministic `xorshift64*` PRNG for reproducible Box-Muller Gaussian white noise.
@@ -202,20 +233,46 @@ impl XorShift64Star {
 #[optimize(speed)]
 pub fn gaussian_noise(len: usize, seed: u64) -> Vec<f32> {
     let mut rng = XorShift64Star::new(seed);
-    let mut out = Vec::with_capacity(len);
-    let mut i = 0usize;
-    while i < len {
-        let u1 = rng.next_uniform_open01();
-        let u2 = rng.next_uniform_open01();
-        let r = sqrtf(-2.0 * lnf(u1));
-        let (s, c) = sincosf(TAU * u2);
-        out.push(r * c);
-        if i + 1 < len {
-            out.push(r * s);
+    let mut out = vec![0.0f32; len];
+    let mut uniform = [0.0f32; 128];
+    for block in out.chunks_mut(uniform.len()) {
+        for u in &mut uniform {
+            *u = rng.next_uniform_open01();
         }
-        i += 2;
+        box_muller(&mut uniform);
+        block.copy_from_slice(&uniform[..block.len()]);
     }
     out
+}
+
+/// Turns pairs of uniform values into pairs of Gaussian ones.
+#[inline(never)]
+#[optimize(speed)]
+fn box_muller(values: &mut [f32; 128]) {
+    let (mut a, mut b) = ([0.0f32; 64], [0.0f32; 64]);
+    for (i, pair) in values.as_chunks::<2>().0.iter().enumerate() {
+        [a[i], b[i]] = *pair;
+    }
+    for (a, b) in a.iter_mut().zip(&mut b) {
+        let r = sqrt_lane(-2.0 * ln_lane(*a));
+        let (s, c) = sincos_lane(TAU * *b);
+        (*a, *b) = (r * c, r * s);
+    }
+    for (i, pair) in values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        *pair = [a[i], b[i]];
+    }
+}
+
+/// Replaces each log spectrum bin with its complex exponential.
+#[inline(never)]
+#[optimize(speed)]
+fn to_polar(bins: &mut [Complex]) {
+    for bin in bins {
+        let re = if bin.re < LOG_MAG_MIN { LOG_MAG_MIN } else { bin.re };
+        let mag = exp_lane(if re > LOG_MAG_MAX { LOG_MAG_MAX } else { re });
+        let (s, c) = sincos_lane(bin.im);
+        *bin = Complex::new(mag * c, mag * s);
+    }
 }
 
 /// Converts unliftered causal and anticausal cepstra into a complex frequency response
@@ -247,10 +304,7 @@ pub fn cepstrum_response(
     }
 
     rfft.rfft_with_scratch(time_buf, fft_scratch, out_response);
-    for bin in out_response.iter_mut() {
-        let mag = expf(bin.re.clamp(LOG_MAG_MIN, LOG_MAG_MAX));
-        *bin = Complex::from_polar(mag, bin.im);
-    }
+    to_polar(out_response);
 }
 
 /// Scales `samples` down uniformly if any sample exceeds `peak` in magnitude,
@@ -537,6 +591,7 @@ impl Vocoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::{roundf, sqrtf};
 
     fn silent_frame(f0_hz: f32) -> [f32; ACOUSTIC_DIM] {
         let mut frame = [0.0f32; ACOUSTIC_DIM];
@@ -737,5 +792,26 @@ mod tests {
         assert!((loud[0] - 0.99).abs() < 1e-6);
         assert!((loud[1] + 0.495).abs() < 1e-6);
         assert_eq!(loud[2], 0.0);
+    }
+
+    #[test]
+    fn pulse_train_adds_up_the_harmonics() {
+        // Below, at and between whole numbers of harmonics, and a single partial one.
+        for f0 in [60.0f32, 200.0, 333.3, 1000.0, 1.05 * HARMONIC_LIMIT * 24_000.0] {
+            let got = pulse_train(&[f0], 24_000.0, 256, HARMONIC_LIMIT);
+            let harmonics = f64::from(HARMONIC_LIMIT / (f0 / 24_000.0));
+            let step = f64::from(roundf(f0 / 24_000.0 * PHASE_STEPS as f32));
+            for (i, &got) in got.iter().enumerate() {
+                let theta = core::f64::consts::TAU * i as f64 * step / f64::from(PHASE_STEPS);
+                let cos = |k: usize| {
+                    f64::from(cosf(((k as f64 * theta) % core::f64::consts::TAU) as f32))
+                };
+                let whole = harmonics as usize;
+                let sum: f64 =
+                    (1..=whole).map(cos).sum::<f64>() + (harmonics - whole as f64) * cos(whole + 1);
+                let want = sum * f64::from(sqrtf(2.0 / harmonics.max(1.0) as f32));
+                assert!((f64::from(got) - want).abs() < 2e-3, "{f0} Hz, {i}: {got}, not {want}");
+            }
+        }
     }
 }

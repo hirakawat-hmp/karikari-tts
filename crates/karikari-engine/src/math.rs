@@ -196,6 +196,77 @@ pub fn cosf(x: f32) -> f32 {
     sincosf(x).1
 }
 
+// Single-precision versions without branches, which the compiler turns into SIMD when they are
+// called in a loop over slices. They are within a few units in the last place.
+
+#[inline(always)]
+pub(crate) fn exp_lane(x: f32) -> f32 {
+    let x = if x < -87.0 { -87.0 } else { x };
+    let x = if x > 88.0 { 88.0 } else { x };
+    // The nearest integer to x / ln 2, from the low bits after adding 1.5 * 2^23.
+    let shifted = x * core::f32::consts::LOG2_E + 12_582_912.0;
+    let n = shifted - 12_582_912.0;
+    let r = x - n * 0.693_145_75 - n * 1.428_606_8e-6;
+    let p = r * 1.388_889e-3 + 8.333_333e-3;
+    let p = p * r + 4.166_666_8e-2;
+    let p = p * r + 1.666_666_7e-1;
+    let p = p * r + 0.5;
+    let p = p * r + 1.0;
+    let p = p * r + 1.0;
+    p * f32::from_bits((shifted.to_bits() << 23).wrapping_add(127 << 23))
+}
+
+#[inline(always)]
+pub(crate) fn sigmoid_lane(x: f32) -> f32 {
+    1.0 / (1.0 + exp_lane(-x))
+}
+
+/// `sqrt(x)` for a normal positive `x`.
+#[inline(always)]
+pub(crate) fn sqrt_lane(x: f32) -> f32 {
+    // Newton steps on 1 / sqrt(x), then one on sqrt(x) itself.
+    let y = f32::from_bits(0x5f37_59df_u32.wrapping_sub(x.to_bits() >> 1));
+    let y = y * (1.5 - 0.5 * x * y * y);
+    let y = y * (1.5 - 0.5 * x * y * y);
+    let s = x * y;
+    s + 0.5 * y * (x - s * s)
+}
+
+/// `ln(x)` for a normal positive `x`.
+#[inline(always)]
+pub(crate) fn ln_lane(x: f32) -> f32 {
+    let bits = x.to_bits().wrapping_sub(0x3f35_04f3);
+    let e = ((bits as i32) >> 23) as f32;
+    let m = f32::from_bits((bits & 0x007f_ffff).wrapping_add(0x3f35_04f3)) - 1.0;
+    let z = m * m;
+    let p = m * 7.037_683_6e-2 - 1.151_461e-1;
+    let p = p * m + 1.167_699_9e-1;
+    let p = p * m - 1.242_014_1e-1;
+    let p = p * m + 1.424_932_3e-1;
+    let p = p * m - 1.666_805_8e-1;
+    let p = p * m + 2.000_071_5e-1;
+    let p = p * m - 2.499_999_4e-1;
+    let p = p * m + 3.333_333e-1;
+    m + (p * m * z - e * 2.121_944_4e-4 - 0.5 * z) + e * 0.693_359_4
+}
+
+/// `(sin(x), cos(x))` for `|x|` up to a few thousand.
+#[inline(always)]
+pub(crate) fn sincos_lane(x: f32) -> (f32, f32) {
+    let shifted = x * core::f32::consts::FRAC_2_PI + 12_582_912.0;
+    let q = shifted - 12_582_912.0;
+    let r = x - q * 1.570_312_5 - q * 4.837_513e-4 - q * 7.549_79e-8;
+    let z = r * r;
+    let s = r + r * z * (-1.666_665_5e-1 + z * (8.332_161e-3 - z * 1.951_529_6e-4));
+    let c = 1.0 - 0.5 * z + z * z * (4.166_664_6e-2 + z * (-1.388_731_6e-3 + z * 2.443_315_7e-5));
+    let quadrant = shifted.to_bits();
+    let (s, c) = (s.to_bits(), c.to_bits());
+    let swap = (quadrant & 1).wrapping_neg() & (s ^ c);
+    let sin = s ^ swap ^ ((quadrant & 2) << 30);
+    let cos = c ^ swap ^ ((quadrant.wrapping_add(1) & 2) << 30);
+    (f32::from_bits(sin), f32::from_bits(cos))
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -358,5 +429,25 @@ mod tests {
         }
         assert!(sinf(f32::NAN).is_nan());
         assert!(cosf(f32::INFINITY).is_nan());
+    }
+
+    #[test]
+    fn lane_functions_are_close_to_the_precise_ones() {
+        let close = |got: f32, want: f32, tolerance: f32, what: &str, x: f32| {
+            assert!((got - want).abs() <= tolerance, "{what}({x}) = {got}, not {want}");
+        };
+        for i in -8700..8800 {
+            let x = i as f32 * 0.01;
+            close(exp_lane(x), expf(x), expf(x) * 5e-7, "exp", x);
+            let (s, c) = sincos_lane(x);
+            close(s, sinf(x), 3e-7, "sin", x);
+            close(c, cosf(x), 3e-7, "cos", x);
+        }
+        for i in 1..20_000 {
+            for x in [i as f32 * 0.01, i as f32 * 5e-5, i as f32 * 1e-9] {
+                close(sqrt_lane(x), sqrtf(x), sqrtf(x) * 3e-7, "sqrt", x);
+                close(ln_lane(x), lnf(x), 2e-7 + lnf(x).abs() * 3e-7, "ln", x);
+            }
+        }
     }
 }
