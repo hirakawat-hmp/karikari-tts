@@ -20,6 +20,7 @@
 | [`crates/karikari-core`](crates/karikari-core/) | `no_std` + `alloc` 対応の共通型・1.58bit/4bit 量子化・コンテナ形式 |
 | [`crates/karikari-engine`](crates/karikari-engine/) | 外部依存ゼロの推論エンジン（ネイティブ & WASM SIMD） |
 | [`crates/karikari-train`](crates/karikari-train/) | PyTorch フリーの 1D 系列学習・蒸留・QAT エンジン |
+| [`crates/karikari-train-gpu`](crates/karikari-train-gpu/) | wgpu で動く GPU 版の学習エンジンの試作（ワークスペースの外、[ADR-0011](docs/adr/0011-wgpu-training-engine.md)） |
 | [`crates/karikari-cli`](crates/karikari-cli/) | CLI・ベンチマーク・オラクル出力ツール |
 | [`tools/relay/`](tools/relay/) | Blood-Rust Relay 用の作業領域分離・交互計測ハーネス |
 

@@ -1,0 +1,31 @@
+[workspace]
+
+[package]
+name = "karikari-train-gpu"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.101"
+license = "Apache-2.0"
+repository = "https://github.com/hirakawat-hmp/karikari-tts"
+description = "Experimental wgpu training engine for the acoustic model (Metal, Vulkan, DirectX 12)"
+publish = false
+
+[dependencies]
+bytemuck = "1.25"
+karikari-core = { path = "../karikari-core" }
+karikari-train = { path = "../karikari-train" }
+pollster = "1.0"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
