@@ -11,7 +11,7 @@ use karikari_train::duration::{DurationSample, DurationTrainConfig, train_durati
 use karikari_train::export::export_kkts_bundle;
 use karikari_train::loss::{AcousticLossWeights, acoustic_loss};
 use karikari_train::optim::AdamW;
-use karikari_train::parallel::{accumulate_sample_gradients, balance, default_num_threads};
+use karikari_train::parallel::{Workers, default_num_threads};
 use karikari_train::safetensors::f32_to_f16;
 use karikari_train::schedule::clip_grad_norm;
 use karikari_train::teacher::{
@@ -140,24 +140,17 @@ fn cpu_steps(
     model.copy_params_to(&mut params);
     let mut opt = AdamW::new(params.len(), lr, 0.0);
     opt.beta2 = 0.99;
+    let mut workers = Workers::new(threads, params.len(), || StudentAcousticModel::new(cfg));
     let mut start = Instant::now();
     let mut last = 0.0;
     for step in 0..warmup + steps {
         if step == warmup {
             start = Instant::now();
         }
-        let batch = balance(batch.iter().collect(), threads, |s: &&AcousticSample| s.num_frames);
-        let now = &params;
-        let mut result = accumulate_sample_gradients(
-            &batch,
-            params.len(),
-            threads,
-            true,
-            || {
-                let mut m = StudentAcousticModel::new(cfg);
-                m.copy_params_from(now);
-                m
-            },
+        let (loss, grads) = workers.mean_gradients(
+            batch,
+            |s| s.num_frames,
+            |m| m.copy_params_from(&params),
             |m, s, grads| {
                 m.zero_grad();
                 let mut pred = vec![0.0f32; s.num_frames * ACOUSTIC_DIM];
@@ -168,9 +161,9 @@ fn cpu_steps(
                 loss
             },
         );
-        clip_grad_norm(&mut [&mut result.grads[..]], 2.0);
-        opt.step(&mut params, &result.grads);
-        last = result.loss;
+        clip_grad_norm(&mut [&mut *grads], 2.0);
+        opt.step(&mut params, grads);
+        last = loss;
     }
     (start.elapsed().as_secs_f64() * 1e3 / steps as f64, last)
 }

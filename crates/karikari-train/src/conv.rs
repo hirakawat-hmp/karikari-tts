@@ -5,7 +5,7 @@
 //! `slice[t * C .. (t + 1) * C]`.
 
 use crate::layers::{BitLinear, RmsNorm};
-use crate::simd;
+use crate::simd::{self, mul_add};
 
 /// 1D depthwise convolution over `[T, C]` with odd kernel size and centered same-padding.
 ///
@@ -63,23 +63,7 @@ impl DepthwiseConv1d {
         let c = self.channels;
         assert_eq!(x.len(), seq_len * c);
         assert_eq!(out.len(), seq_len * c);
-        let pad = (self.kernel_size / 2) as isize;
-
-        for t in 0..seq_len {
-            let y_t = &mut out[t * c..(t + 1) * c];
-            y_t.copy_from_slice(&self.bias);
-            for k in 0..self.kernel_size {
-                let src_t = t as isize + (k as isize - pad) * dilation as isize;
-                if src_t >= 0 && (src_t as usize) < seq_len {
-                    let st = src_t as usize;
-                    let x_st = &x[st * c..(st + 1) * c];
-                    let w_k = &self.weight[k * c..(k + 1) * c];
-                    for ch in 0..c {
-                        y_t[ch] += x_st[ch] * w_k[ch];
-                    }
-                }
-            }
-        }
+        dilated_forward(x, dilation, &self.weight, &self.bias, out);
     }
 
     #[optimize(speed)]
@@ -100,28 +84,92 @@ impl DepthwiseConv1d {
         assert_eq!(x.len(), seq_len * c);
         assert_eq!(grad_out.len(), seq_len * c);
         assert_eq!(grad_x.len(), seq_len * c);
-        grad_x.fill(0.0);
-        let pad = (self.kernel_size / 2) as isize;
+        let (grad_weight, grad_bias) = (&mut self.grad_weight, &mut self.grad_bias);
+        dilated_backward(x, grad_out, dilation, &self.weight, grad_weight, grad_bias, grad_x);
+    }
+}
 
-        for t in 0..seq_len {
-            let go_t = &grad_out[t * c..(t + 1) * c];
-            for ch in 0..c {
-                self.grad_bias[ch] += go_t[ch];
+/// The input frames that weight row `k` of `kernel` meets, and the first output frame that they add to.
+#[inline(always)]
+fn overlap(
+    k: usize,
+    kernel: usize,
+    dilation: usize,
+    frames: usize,
+) -> (core::ops::Range<usize>, usize) {
+    let (ahead, behind) = (k * dilation, (kernel / 2) * dilation);
+    if ahead >= behind {
+        let shift = (ahead - behind).min(frames);
+        (shift..frames, 0)
+    } else {
+        let shift = (behind - ahead).min(frames);
+        (0..frames - shift, shift)
+    }
+}
+
+widest! {
+    fn dilated_forward(
+        x: &[f32], dilation: usize, weight: &[f32], bias: &[f32], out: &mut [f32],
+    ) => dilated_forward_inner
+}
+
+#[inline(always)]
+fn dilated_forward_inner<const FMA: bool, const LANES: usize>(
+    x: &[f32],
+    dilation: usize,
+    weight: &[f32],
+    bias: &[f32],
+    out: &mut [f32],
+) {
+    let c = bias.len();
+    let (frames, kernel) = (x.len() / c, weight.len() / c);
+    out.chunks_exact_mut(c).for_each(|row| row.copy_from_slice(bias));
+    for (k, w) in weight.chunks_exact(c).enumerate() {
+        let (from, to) = overlap(k, kernel, dilation, frames);
+        let x = &x[from.start * c..from.end * c];
+        for (out, x) in out[to * c..].chunks_exact_mut(c).zip(x.chunks_exact(c)) {
+            for ((o, &x), &w) in out.iter_mut().zip(x).zip(w) {
+                *o = mul_add::<FMA>(x, w, *o);
             }
-            for k in 0..self.kernel_size {
-                let src_t = t as isize + (k as isize - pad) * dilation as isize;
-                if src_t >= 0 && (src_t as usize) < seq_len {
-                    let st = src_t as usize;
-                    let x_st = &x[st * c..(st + 1) * c];
-                    let gx_st = &mut grad_x[st * c..(st + 1) * c];
-                    let w_k = &self.weight[k * c..(k + 1) * c];
-                    let gw_k = &mut self.grad_weight[k * c..(k + 1) * c];
-                    for ch in 0..c {
-                        let g = go_t[ch];
-                        gw_k[ch] += g * x_st[ch];
-                        gx_st[ch] += g * w_k[ch];
-                    }
-                }
+        }
+    }
+}
+
+widest! {
+    fn dilated_backward(
+        x: &[f32], grad_out: &[f32], dilation: usize, weight: &[f32],
+        grad_weight: &mut [f32], grad_bias: &mut [f32], grad_x: &mut [f32],
+    ) => dilated_backward_inner
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dilated_backward_inner<const FMA: bool, const LANES: usize>(
+    x: &[f32],
+    grad_out: &[f32],
+    dilation: usize,
+    weight: &[f32],
+    grad_weight: &mut [f32],
+    grad_bias: &mut [f32],
+    grad_x: &mut [f32],
+) {
+    let c = grad_bias.len();
+    let (frames, kernel) = (x.len() / c, weight.len() / c);
+    grad_x.fill(0.0);
+    for go in grad_out.chunks_exact(c) {
+        grad_bias.iter_mut().zip(go).for_each(|(b, g)| *b += g);
+    }
+    let rows = weight.chunks_exact(c).zip(grad_weight.chunks_exact_mut(c)).enumerate();
+    for (k, (w, grad_w)) in rows {
+        let (from, to) = overlap(k, kernel, dilation, frames);
+        let from = from.start * c..from.end * c;
+        let inputs = x[from.clone()].chunks_exact(c).zip(grad_x[from].chunks_exact_mut(c));
+        for (go, (x, gx)) in grad_out[to * c..].chunks_exact(c).zip(inputs) {
+            for ((g, &x), &go) in grad_w.iter_mut().zip(x).zip(go) {
+                *g = mul_add::<FMA>(go, x, *g);
+            }
+            for ((g, &w), &go) in gx.iter_mut().zip(w).zip(go) {
+                *g = mul_add::<FMA>(go, w, *g);
             }
         }
     }
@@ -182,13 +230,7 @@ impl Film {
         let c = self.channels;
         assert_eq!(x.len(), seq_len * c);
         assert_eq!(out.len(), seq_len * c);
-        for t in 0..seq_len {
-            let x_t = &x[t * c..(t + 1) * c];
-            let y_t = &mut out[t * c..(t + 1) * c];
-            for ch in 0..c {
-                y_t[ch] = x_t[ch] * (1.0 + self.gamma[ch]) + self.beta[ch];
-            }
-        }
+        film_forward(x, &self.gamma, &self.beta, out);
     }
 
     #[optimize(speed)]
@@ -197,16 +239,55 @@ impl Film {
         assert_eq!(x.len(), seq_len * c);
         assert_eq!(grad_out.len(), seq_len * c);
         assert_eq!(grad_x.len(), seq_len * c);
-        for t in 0..seq_len {
-            let x_t = &x[t * c..(t + 1) * c];
-            let go_t = &grad_out[t * c..(t + 1) * c];
-            let gx_t = &mut grad_x[t * c..(t + 1) * c];
-            for ch in 0..c {
-                let g = go_t[ch];
-                self.grad_gamma[ch] += g * x_t[ch];
-                self.grad_beta[ch] += g;
-                gx_t[ch] = g * (1.0 + self.gamma[ch]);
-            }
+        let (grad_gamma, grad_beta) = (&mut self.grad_gamma, &mut self.grad_beta);
+        film_backward(x, grad_out, &self.gamma, grad_gamma, grad_beta, grad_x);
+    }
+}
+
+widest! {
+    fn film_forward(x: &[f32], gamma: &[f32], beta: &[f32], out: &mut [f32]) => film_forward_inner
+}
+
+#[inline(always)]
+fn film_forward_inner<const FMA: bool, const LANES: usize>(
+    x: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+    out: &mut [f32],
+) {
+    let c = gamma.len();
+    for (out, x) in out.chunks_exact_mut(c).zip(x.chunks_exact(c)) {
+        for (((o, &x), &g), &b) in out.iter_mut().zip(x).zip(gamma).zip(beta) {
+            *o = mul_add::<FMA>(x, 1.0 + g, b);
+        }
+    }
+}
+
+widest! {
+    fn film_backward(
+        x: &[f32], grad_out: &[f32], gamma: &[f32],
+        grad_gamma: &mut [f32], grad_beta: &mut [f32], grad_x: &mut [f32],
+    ) => film_backward_inner
+}
+
+#[inline(always)]
+fn film_backward_inner<const FMA: bool, const LANES: usize>(
+    x: &[f32],
+    grad_out: &[f32],
+    gamma: &[f32],
+    grad_gamma: &mut [f32],
+    grad_beta: &mut [f32],
+    grad_x: &mut [f32],
+) {
+    let c = gamma.len();
+    let rows = x.chunks_exact(c).zip(grad_out.chunks_exact(c));
+    for ((x, go), gx) in rows.zip(grad_x.chunks_exact_mut(c)) {
+        for ((g, &x), &go) in grad_gamma.iter_mut().zip(x).zip(go) {
+            *g = mul_add::<FMA>(go, x, *g);
+        }
+        grad_beta.iter_mut().zip(go).for_each(|(b, g)| *b += g);
+        for ((g, &go), &gamma) in gx.iter_mut().zip(go).zip(gamma) {
+            *g = go * (1.0 + gamma);
         }
     }
 }

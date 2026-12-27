@@ -12,6 +12,35 @@ pub struct AdamW {
     v: Vec<f32>,
 }
 
+struct Rates {
+    lr: f32,
+    decay: f32,
+    eps: f32,
+    betas: [f32; 2],
+    corrections: [f32; 2],
+}
+
+widest! {
+    fn update(r: &Rates, grads: &[f32], m: &mut [f32], v: &mut [f32], params: &mut [f32]) => update_inner
+}
+
+#[inline(always)]
+fn update_inner<const FMA: bool, const LANES: usize>(
+    r: &Rates,
+    grads: &[f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    params: &mut [f32],
+) {
+    let ([beta1, beta2], [bc1, bc2]) = (r.betas, r.corrections);
+    for (((p, &g), m), v) in params.iter_mut().zip(grads).zip(m).zip(v) {
+        *m = beta1 * *m + (1.0 - beta1) * g;
+        *v = beta2 * *v + (1.0 - beta2) * g * g;
+        let (m_hat, v_hat) = (*m / bc1, *v / bc2);
+        *p -= r.lr * (m_hat / (v_hat.sqrt() + r.eps) + r.decay * *p);
+    }
+}
+
 impl AdamW {
     pub fn new(num_params: usize, lr: f32, weight_decay: f32) -> Self {
         Self {
@@ -35,15 +64,14 @@ impl AdamW {
         let bc1 = 1.0 - self.beta1.powi(t);
         let bc2 = 1.0 - self.beta2.powi(t);
 
-        for i in 0..params.len() {
-            let g = grads[i];
-            self.m[i] = self.beta1 * self.m[i] + (1.0 - self.beta1) * g;
-            self.v[i] = self.beta2 * self.v[i] + (1.0 - self.beta2) * g * g;
-            let m_hat = self.m[i] / bc1;
-            let v_hat = self.v[i] / bc2;
-            params[i] -=
-                self.lr * (m_hat / (v_hat.sqrt() + self.eps) + self.weight_decay * params[i]);
-        }
+        let rates = Rates {
+            lr: self.lr,
+            decay: self.weight_decay,
+            eps: self.eps,
+            betas: [self.beta1, self.beta2],
+            corrections: [bc1, bc2],
+        };
+        update(&rates, grads, &mut self.m, &mut self.v, params);
     }
 
     /// Everything a run needs to go on from here, as little-endian words.

@@ -22,6 +22,7 @@
 | [0014](0014-wgpu-training-engine.md) | wgpu による GPU 学習エンジンの試作 (`karikari-train-gpu`) | Proposed |
 | [0015](0015-voice-weights-v0.2.0.md) | v0.2.0 の声の重み | Proposed |
 | [0016](0016-integer-kernels-and-simd-math.md) | 8ビット整数の行列計算と、まとめて計算する初等関数 | Proposed |
+| [0017](0017-faster-cpu-training.md) | CPU の学習を、行列の作りと CPU の命令に合わせて速くする | Proposed |
 
 ## 運用ルール
 

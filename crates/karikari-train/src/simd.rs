@@ -15,11 +15,12 @@ pub enum Layout {
     Columns,
 }
 
+/// Compiles `$inner::<FMA, LANES>` for the widest registers there are, and makes `$name` pick at run time.
 macro_rules! widest {
-    ($(#[$doc:meta])* pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) => $inner:ident) => {
+    ($(#[$doc:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) => $inner:ident) => {
         $(#[$doc])*
         #[allow(clippy::too_many_arguments)]
-        pub fn $name($($arg: $ty),*) {
+        $vis fn $name($($arg: $ty),*) {
             #[cfg(target_arch = "x86_64")]
             {
                 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx2,fma")]
@@ -235,7 +236,7 @@ widest! {
 }
 
 #[inline(always)]
-fn gate_inner<const FMA: bool, const LANES: usize>(
+pub fn gate_inner<const FMA: bool, const LANES: usize>(
     x: &[f32],
     w: &[f32],
     b: &[f32],
@@ -246,21 +247,38 @@ fn gate_inner<const FMA: bool, const LANES: usize>(
     }
 }
 
-widest! {
-    /// `out[c] = sigmoid(w[c] * x[c] + b[c])`
-    pub fn gate(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) => gate_inner
-}
-
+/// `out[c] = exp(rate[c] * r[c])`
 #[inline(always)]
-fn decay_inner<const FMA: bool, const LANES: usize>(rate: &[f32], r: &[f32], out: &mut [f32]) {
+pub fn decay_inner<const FMA: bool, const LANES: usize>(rate: &[f32], r: &[f32], out: &mut [f32]) {
     for ((o, &rate), &r) in out.iter_mut().zip(rate).zip(r) {
         *o = exp::<FMA>(rate * r);
     }
 }
 
+#[inline(always)]
+fn add_inner<const FMA: bool, const LANES: usize>(to: &mut [f32], x: &[f32]) {
+    for (t, x) in to.iter_mut().zip(x) {
+        *t += x;
+    }
+}
+
 widest! {
-    /// `out[c] = exp(rate[c] * r[c])`
-    pub fn decay(rate: &[f32], r: &[f32], out: &mut [f32]) => decay_inner
+    /// `to += x`
+    pub fn add(to: &mut [f32], x: &[f32]) => add_inner
+}
+
+#[inline(always)]
+fn halves_inner<const FMA: bool, const LANES: usize>(x: &[u16], out: &mut [f32]) {
+    for (o, &h) in out.iter_mut().zip(x) {
+        // Exponent and fraction in their places, which is 2^-112 times the value, subnormal or not.
+        let size = f32::from_bits((h as u32 & 0x7FFF) << 13) * f32::from_bits((127 + 112) << 23);
+        *o = f32::from_bits(size.to_bits() | (h as u32 & 0x8000) << 16);
+    }
+}
+
+widest! {
+    /// Finite half-precision numbers as `f32`.
+    pub fn halves(x: &[u16], out: &mut [f32]) => halves_inner
 }
 
 #[cfg(test)]
@@ -302,6 +320,16 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn halves_match_the_scalar_conversion() {
+        let finite: Vec<u16> = (0..=u16::MAX).filter(|h| h & 0x7C00 != 0x7C00).collect();
+        let mut out = vec![0.0f32; finite.len()];
+        halves(&finite, &mut out);
+        for (h, v) in finite.iter().zip(&out) {
+            assert_eq!(v.to_bits(), crate::safetensors::f16_to_f32(*h).to_bits(), "{h:#06x}");
         }
     }
 

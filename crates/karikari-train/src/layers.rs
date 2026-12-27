@@ -3,7 +3,7 @@
 //! Every layer implements explicit forward and backward passes and must be
 //! verified against central finite-difference gradients in unit tests.
 
-use crate::simd::{Layout, gemm_add};
+use crate::simd::{Layout, gemm_add, mul_add};
 use karikari_core::quant::{pack_i4, pack_ternary5, quantize_absmean_ternary};
 
 /// `Y[m, n] = bias[n] + X[m, k] * W[n, k]^T`
@@ -181,6 +181,12 @@ impl BitLinear {
         self.grad_weight.fill(0.0);
     }
 
+    /// The weights of a forward pass, `-scale`, 0 or `scale`, and that scale.
+    pub(crate) fn quantized(&mut self) -> (&[f32], f32) {
+        self.refresh_quantized();
+        (&self.cached_q, self.cached_scale)
+    }
+
     /// Recomputes `cached_q = trit * scale` in-place from `shadow_weight`.
     #[inline]
     fn refresh_quantized(&mut self) {
@@ -269,6 +275,12 @@ impl Int4Linear {
         self.grad_weight.fill(0.0);
     }
 
+    /// The weights of a forward pass.
+    pub(crate) fn quantized(&mut self) -> &[f32] {
+        self.refresh_quantized();
+        &self.cached_q
+    }
+
     #[inline]
     fn refresh_quantized(&mut self) {
         let in_d = self.in_dim;
@@ -355,15 +367,7 @@ impl RmsNorm {
     pub fn forward(&self, x: &[f32], batch: usize, out: &mut [f32]) {
         assert_eq!(x.len(), batch * self.dim);
         assert_eq!(out.len(), batch * self.dim);
-        for b in 0..batch {
-            let xb = &x[b * self.dim..(b + 1) * self.dim];
-            let yb = &mut out[b * self.dim..(b + 1) * self.dim];
-            let mean_sq = xb.iter().map(|v| v * v).sum::<f32>() / (self.dim as f32);
-            let inv_rms = 1.0 / (mean_sq + self.eps).sqrt();
-            for i in 0..self.dim {
-                yb[i] = xb[i] * inv_rms * self.gamma[i];
-            }
-        }
+        norm_forward(x, self.eps, &self.gamma, out);
     }
 
     #[optimize(speed)]
@@ -371,25 +375,81 @@ impl RmsNorm {
         assert_eq!(x.len(), batch * self.dim);
         assert_eq!(grad_out.len(), batch * self.dim);
         assert_eq!(grad_x.len(), batch * self.dim);
-        let inv_n = 1.0 / (self.dim as f32);
+        norm_backward(x, grad_out, self.eps, &self.gamma, &mut self.grad_gamma, grad_x);
+    }
+}
 
-        for b in 0..batch {
-            let xb = &x[b * self.dim..(b + 1) * self.dim];
-            let go = &grad_out[b * self.dim..(b + 1) * self.dim];
-            let gx = &mut grad_x[b * self.dim..(b + 1) * self.dim];
-            let mean_sq = xb.iter().map(|v| v * v).sum::<f32>() * inv_n;
-            let inv_rms = 1.0 / (mean_sq + self.eps).sqrt();
+/// The sum of the squares, added up in 16 parts, which the compiler may do at the same time.
+#[inline(always)]
+fn sum_of_squares<const FMA: bool>(x: &[f32]) -> f32 {
+    let mut sums = [0.0f32; 16];
+    let (parts, rest) = x.as_chunks::<16>();
+    for part in parts {
+        for (s, &v) in sums.iter_mut().zip(part) {
+            *s = mul_add::<FMA>(v, v, *s);
+        }
+    }
+    sums.iter().sum::<f32>() + rest.iter().map(|v| v * v).sum::<f32>()
+}
 
-            let mut dot = 0.0f32;
-            for i in 0..self.dim {
-                let x_norm = xb[i] * inv_rms;
-                self.grad_gamma[i] += go[i] * x_norm;
-                dot += go[i] * self.gamma[i] * xb[i];
+widest! {
+    fn norm_forward(x: &[f32], eps: f32, gamma: &[f32], out: &mut [f32]) => norm_forward_inner
+}
+
+#[inline(always)]
+fn norm_forward_inner<const FMA: bool, const LANES: usize>(
+    x: &[f32],
+    eps: f32,
+    gamma: &[f32],
+    out: &mut [f32],
+) {
+    let dim = gamma.len();
+    for (x, out) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
+        let inv_rms = 1.0 / (sum_of_squares::<FMA>(x) / dim as f32 + eps).sqrt();
+        for ((o, x), g) in out.iter_mut().zip(x).zip(gamma) {
+            *o = x * inv_rms * g;
+        }
+    }
+}
+
+widest! {
+    fn norm_backward(
+        x: &[f32], grad_out: &[f32], eps: f32, gamma: &[f32], grad_gamma: &mut [f32], grad_x: &mut [f32],
+    ) => norm_backward_inner
+}
+
+#[inline(always)]
+fn norm_backward_inner<const FMA: bool, const LANES: usize>(
+    x: &[f32],
+    grad_out: &[f32],
+    eps: f32,
+    gamma: &[f32],
+    grad_gamma: &mut [f32],
+    grad_x: &mut [f32],
+) {
+    let dim = gamma.len();
+    let rows = x.chunks_exact(dim).zip(grad_out.chunks_exact(dim));
+    for ((x, grad_out), grad_x) in rows.zip(grad_x.chunks_exact_mut(dim)) {
+        let inv_rms = 1.0 / (sum_of_squares::<FMA>(x) / dim as f32 + eps).sqrt();
+        for ((gx, &go), &g) in grad_x.iter_mut().zip(grad_out).zip(gamma) {
+            *gx = go * g * inv_rms;
+        }
+        let mut dots = [0.0f32; 16];
+        let (gx_parts, gx_rest) = grad_x.as_chunks::<16>();
+        let (x_parts, x_rest) = x.as_chunks::<16>();
+        for (gx, x) in gx_parts.iter().zip(x_parts) {
+            for ((d, &gx), &x) in dots.iter_mut().zip(gx).zip(x) {
+                *d = mul_add::<FMA>(gx, x, *d);
             }
-            let coeff = dot * inv_rms * inv_rms * inv_rms * inv_n;
-            for i in 0..self.dim {
-                gx[i] = go[i] * self.gamma[i] * inv_rms - xb[i] * coeff;
-            }
+        }
+        let dot = dots.iter().sum::<f32>()
+            + gx_rest.iter().zip(x_rest).map(|(gx, x)| gx * x).sum::<f32>();
+        let coeff = dot * inv_rms * inv_rms / dim as f32;
+        for ((gg, &go), &x) in grad_gamma.iter_mut().zip(grad_out).zip(x) {
+            *gg = mul_add::<FMA>(go, x * inv_rms, *gg);
+        }
+        for (gx, &x) in grad_x.iter_mut().zip(x) {
+            *gx = mul_add::<FMA>(-coeff, x, *gx);
         }
     }
 }

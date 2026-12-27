@@ -49,6 +49,7 @@ pub fn lifter(k: usize) -> f32 {
 /// vocoder's lifter shrinks until they hardly matter, and too little on the level and the broad shape.
 /// So the error is taken after the lifter. By Parseval, its norm is the RMS difference of the log spectra:
 /// `log|H|` has the sum of causal and anticausal coefficients, the phase of `H` their difference.
+#[inline(always)]
 fn frame_loss(pred: &[f32], target: &[f32], w: &AcousticLossWeights, grad: &mut [f32]) -> f32 {
     let d = |i: usize| pred[i] - target[i];
     let mut total = 0.0f32;
@@ -129,14 +130,33 @@ pub fn acoustic_loss(
     if frames == 0 {
         return (0.0, grad);
     }
-    let inverse = 1.0 / frames as f32;
+    let mut loss = 0.0f32;
+    all_frames(pred, target, weights, &mut grad, &mut loss);
+    (loss, grad)
+}
+
+widest! {
+    fn all_frames(
+        pred: &[f32], target: &[f32], weights: &AcousticLossWeights, grad: &mut [f32], loss: &mut f32,
+    ) => all_frames_inner
+}
+
+#[inline(always)]
+fn all_frames_inner<const FMA: bool, const LANES: usize>(
+    pred: &[f32],
+    target: &[f32],
+    weights: &AcousticLossWeights,
+    grad: &mut [f32],
+    loss: &mut f32,
+) {
+    let inverse = 1.0 / (pred.len() / ACOUSTIC_DIM) as f32;
     let mut sum = 0.0f64;
     let rows = pred.as_chunks::<ACOUSTIC_DIM>().0.iter().zip(target.as_chunks::<ACOUSTIC_DIM>().0);
     for ((p, t), g) in rows.zip(grad.as_chunks_mut::<ACOUSTIC_DIM>().0) {
         sum += frame_loss(p, t, weights, g) as f64;
         g.iter_mut().for_each(|g| *g *= inverse);
     }
-    ((sum * inverse as f64) as f32, grad)
+    *loss = (sum * inverse as f64) as f32;
 }
 
 #[inline]

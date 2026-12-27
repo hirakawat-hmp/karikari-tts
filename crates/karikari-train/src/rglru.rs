@@ -12,7 +12,7 @@
 //! where `h[-1, c] = 0`, `C_CONST = 8.0`, and `EPS = 1e-6` ensures smooth
 //! derivatives even when `a[t, c]` approaches `1.0`.
 
-use crate::simd;
+use crate::simd::{self, mul_add};
 
 const C_CONST: f32 = 8.0;
 const SQRT_EPS: f32 = 1e-6;
@@ -162,33 +162,8 @@ impl RgLru {
         self.cached_s.resize(total, 0.0);
         self.cached_h.resize(total, 0.0);
 
-        let sp: Vec<f32> = self.a_param.iter().map(|&p| softplus(p)).collect();
-
-        let rate: Vec<f32> = sp.iter().map(|s| -C_CONST * s).collect();
-
-        for t in 0..seq_len {
-            let row = t * c..(t + 1) * c;
-            let x = &x[row.clone()];
-            let r = &mut self.cached_r[row.clone()];
-            let i = &mut self.cached_i[row.clone()];
-            let a = &mut self.cached_a[row.clone()];
-            simd::gate(x, &self.w_r, &self.b_r, r);
-            simd::gate(x, &self.w_i, &self.b_i, i);
-            simd::decay(&rate, r, a);
-            let s = &mut self.cached_s[row.clone()];
-            let (before, now) = self.cached_h.split_at_mut(t * c);
-            let now = &mut now[..c];
-            for ch in 0..c {
-                s[ch] = (1.0 - a[ch] * a[ch] + SQRT_EPS).sqrt();
-                now[ch] = s[ch] * (i[ch] * x[ch]);
-            }
-            if t > 0 {
-                for ((now, a), before) in now.iter_mut().zip(a.iter()).zip(&before[(t - 1) * c..]) {
-                    *now += a * before;
-                }
-            }
-            out[row].copy_from_slice(now);
-        }
+        let rate: Vec<f32> = self.a_param.iter().map(|&p| -C_CONST * softplus(p)).collect();
+        forward(self, &rate, x, out);
     }
 
     /// Exact Backpropagation Through Time (BPTT) accumulating parameter gradients
@@ -203,42 +178,114 @@ impl RgLru {
         assert_eq!(grad_out.len(), total);
         assert_eq!(grad_x.len(), total);
 
-        let sp: Vec<f32> = self.a_param.iter().map(|&p| softplus(p)).collect();
-        let dsp: Vec<f32> = self.a_param.iter().map(|&p| sigmoid(p)).collect();
-        let mut dh_next = vec![0.0f32; c];
+        let rate: Vec<f32> = self.a_param.iter().map(|&p| -C_CONST * softplus(p)).collect();
+        // The gradient of the log decay is first summed without what depends on the channel alone.
+        let mut grad_rate = vec![0.0f32; c];
+        backward(self, &rate, x, grad_out, &mut grad_rate, grad_x);
+        for ((g, &sum), &p) in self.grad_a_param.iter_mut().zip(&grad_rate).zip(&self.a_param) {
+            *g += sum * -C_CONST * sigmoid(p);
+        }
+    }
+}
 
-        for t in (0..seq_len).rev() {
-            let base = t * c;
-            for ch in 0..c {
-                let idx = base + ch;
-                let xv = x[idx];
-                let r = self.cached_r[idx];
-                let i = self.cached_i[idx];
-                let a = self.cached_a[idx];
-                let s = self.cached_s[idx];
-                let h_prev = if t == 0 { 0.0 } else { self.cached_h[idx - c] };
+widest! {
+    fn forward(lru: &mut RgLru, rate: &[f32], x: &[f32], out: &mut [f32]) => forward_inner
+}
 
-                let dh = grad_out[idx] + dh_next[ch];
-                dh_next[ch] = dh * a;
+#[inline(always)]
+fn forward_inner<const FMA: bool, const LANES: usize>(
+    lru: &mut RgLru,
+    rate: &[f32],
+    x: &[f32],
+    out: &mut [f32],
+) {
+    let c = lru.channels;
+    let mut before = vec![0.0f32; c];
+    let gates = lru.cached_r.chunks_exact_mut(c).zip(lru.cached_i.chunks_exact_mut(c));
+    let states = lru.cached_a.chunks_exact_mut(c).zip(lru.cached_s.chunks_exact_mut(c));
+    let rows = x.chunks_exact(c).zip(out.chunks_exact_mut(c)).zip(lru.cached_h.chunks_exact_mut(c));
+    for (((x, out), h), ((r, i), (a, s))) in rows.zip(gates.zip(states)) {
+        simd::gate_inner::<FMA, LANES>(x, &lru.w_r, &lru.b_r, r);
+        simd::gate_inner::<FMA, LANES>(x, &lru.w_i, &lru.b_i, i);
+        simd::decay_inner::<FMA, LANES>(rate, r, a);
+        for (s, &a) in s.iter_mut().zip(a.iter()) {
+            *s = (1.0 - a * a + SQRT_EPS).sqrt();
+        }
+        for (((h, &s), &i), &x) in h.iter_mut().zip(s.iter()).zip(i.iter()).zip(x) {
+            *h = s * (i * x);
+        }
+        for ((h, &a), before) in h.iter_mut().zip(a.iter()).zip(&mut before) {
+            *h = mul_add::<FMA>(a, *before, *h);
+            *before = *h;
+        }
+        out.copy_from_slice(h);
+    }
+}
 
-                let u = i * xv;
-                let da = dh * (h_prev - (a / s) * u);
+widest! {
+    fn backward(
+        lru: &mut RgLru, rate: &[f32], x: &[f32], grad_out: &[f32],
+        grad_rate: &mut [f32], grad_x: &mut [f32],
+    ) => backward_inner
+}
 
-                let dlog_a = da * a;
-                self.grad_a_param[ch] += dlog_a * (-C_CONST * r) * dsp[ch];
+#[inline(always)]
+fn backward_inner<const FMA: bool, const LANES: usize>(
+    lru: &mut RgLru,
+    rate: &[f32],
+    x: &[f32],
+    grad_out: &[f32],
+    grad_rate: &mut [f32],
+    grad_x: &mut [f32],
+) {
+    let c = lru.channels;
+    let zeros = vec![0.0f32; c];
+    let [mut dh_next, mut dz_r, mut dz_i, mut du] =
+        [const { Vec::new() }; 4].map(|mut v: Vec<f32>| {
+            v.resize(c, 0.0);
+            v
+        });
+    for (t, gx) in grad_x.chunks_exact_mut(c).enumerate().rev() {
+        let row = t * c..(t + 1) * c;
+        let (x, go) = (&x[row.clone()], &grad_out[row.clone()]);
+        let (r, i) = (&lru.cached_r[row.clone()], &lru.cached_i[row.clone()]);
+        let (a, s) = (&lru.cached_a[row.clone()], &lru.cached_s[row]);
+        let before = if t == 0 { &zeros[..] } else { &lru.cached_h[(t - 1) * c..t * c] };
 
-                let dr = dlog_a * (-C_CONST * sp[ch]);
-                let dz_r = dr * r * (1.0 - r);
-                self.grad_w_r[ch] += dz_r * xv;
-                self.grad_b_r[ch] += dz_r;
-
-                let du = dh * s;
-                let di = du * xv;
-                let dz_i = di * i * (1.0 - i);
-                self.grad_w_i[ch] += dz_i * xv;
-                self.grad_b_i[ch] += dz_i;
-
-                grad_x[idx] = du * i + dz_r * self.w_r[ch] + dz_i * self.w_i[ch];
+        // Few arrays in each loop, or the compiler gives up on proving that they are apart.
+        let inputs = a.iter().zip(s).zip(i.iter().zip(x)).zip(go.iter().zip(before));
+        let sums = dh_next.iter_mut().zip(&mut dz_r).zip(&mut du);
+        for (((dh_next, da), du), (((&a, &s), (&i, &x)), (&go, &before))) in sums.zip(inputs) {
+            let dh = go + *dh_next;
+            *dh_next = dh * a;
+            *du = dh * s;
+            // The gradient of log a.
+            *da = dh * (before - (a / s) * (i * x)) * a;
+        }
+        for ((g, &da), &r) in grad_rate.iter_mut().zip(&dz_r).zip(r) {
+            *g = mul_add::<FMA>(da, r, *g);
+        }
+        for ((dz, &rate), &r) in dz_r.iter_mut().zip(rate).zip(r) {
+            *dz *= rate * (r * (1.0 - r));
+        }
+        for (((dz, &du), &x), &i) in dz_i.iter_mut().zip(&du).zip(x).zip(i) {
+            *dz = du * x * (i * (1.0 - i));
+        }
+        for (dz, w, b) in [
+            (&dz_r, &mut lru.grad_w_r, &mut lru.grad_b_r),
+            (&dz_i, &mut lru.grad_w_i, &mut lru.grad_b_i),
+        ] {
+            for ((w, &dz), &x) in w.iter_mut().zip(dz).zip(x) {
+                *w = mul_add::<FMA>(dz, x, *w);
+            }
+            b.iter_mut().zip(dz).for_each(|(b, dz)| *b += dz);
+        }
+        for ((gx, &du), &i) in gx.iter_mut().zip(&du).zip(i) {
+            *gx = du * i;
+        }
+        for (dz, w) in [(&dz_r, &lru.w_r), (&dz_i, &lru.w_i)] {
+            for ((gx, &dz), &w) in gx.iter_mut().zip(dz).zip(w) {
+                *gx = mul_add::<FMA>(dz, w, *gx);
             }
         }
     }
