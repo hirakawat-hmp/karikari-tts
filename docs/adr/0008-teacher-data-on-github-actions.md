@@ -27,7 +27,9 @@
 | 教師の出力 (`dump-teacher`) | 約31分 |
 | ジョブ全体 | 41分 |
 
-できた音声は約51時間分、ファイルは 4.69 GB (train 4.54 GB を3つに分割、validation 95 MB、test 53 MB) だった。上限の6時間には、単純計算で約15万文まで収まる。割り当てられる CPU で時間は変わる。
+できた音声は約51時間分、ファイルは 4.69 GB (train 4.54 GB を3つに分割、validation 95 MB、test 53 MB) だった。割り当てられる CPU で時間は変わる。
+
+そのあと推論と読みを速くし、全体は14〜21分になった ([ADR-0011](0011-fast-teacher-inference.md))。上限の6時間には、遅いほうの CPU でも、単純計算で約30万文まで収まる。
 
 ## Alternatives Considered
 

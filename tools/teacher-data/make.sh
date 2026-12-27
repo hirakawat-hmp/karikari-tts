@@ -14,7 +14,7 @@ cd "$root"
 
 "$tool/fetch.sh" "$inputs"
 cargo build --release --locked -p karikari-cli
-cargo build --release --locked --manifest-path "$tool/Cargo.toml"
+(cd "$tool" && cargo build --release --locked)  # .cargo/config.toml を効かせる
 
 # 足した文が先。数を絞って試すときに、そこから読まれる
 set --
@@ -32,6 +32,6 @@ for split in train validation test; do
     rm "$file"
   fi
 done
-gzip -9 -c "$out/ids.jsonl" > "$out/teacher-ids.jsonl.gz"
+gzip -9 -n -c "$out/ids.jsonl" > "$out/teacher-ids.jsonl.gz"
 rm "$out/ids.jsonl"
 ls -l "$out"

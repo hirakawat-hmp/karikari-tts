@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "chibi-tts-rs"
 version = "0.1.0"
-source = "git+https://github.com/hirakawat-hmp/chibi-tts-rs?rev=db7f420047e416ca2e80a61620f6134691893dff#db7f420047e416ca2e80a61620f6134691893dff"
+source = "git+https://github.com/hirakawat-hmp/chibi-tts-rs?rev=4e8eab00d919bddaa7399c5f3835c37466e70347#4e8eab00d919bddaa7399c5f3835c37466e70347"
 dependencies = [
  "serde",
  "serde_json",
