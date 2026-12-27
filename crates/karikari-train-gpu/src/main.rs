@@ -26,10 +26,11 @@ karikari-train-gpu bench [--batches 16,64] [--steps 10] [--warmup 3] [--threads 
     writes them for bench/torch_step.py, which knows only the default shape. bench/run.sh does all three.
 karikari-train-gpu train --cache train.kktc --eval-cache validation.kktc --out model.kkts
     [--out-i8 i8.kkts] [--dict ja.kkgd] [--epochs 10] [--dur-epochs 10] [--batch 16] [--lr 4e-3]
-    [--eval-every 2000] [--threads N]
+    [--eval-every 2000] [--test-cache test.kktc] [--threads N]
     Like `karikari train-kkts`, with the acoustic model on the GPU. Every --eval-every steps, and at the
-    end, it evaluates the weights. Those on the way are saved as model.step2000.kkts and so on; 0 turns
-    that off. An interrupted run cannot be resumed.
+    end, it evaluates the weights. Those on the way are saved as model.step2000.kkts and so on, with both
+    heads if --out-i8 is given; 0 turns that off. The figures for --test-cache are those to publish when
+    the validation ones choose between the saved weights. An interrupted run cannot be resumed.
 Both take the shape of the model: [--arch bi|causal] [--channels 128] [--hidden 512] [--loops 6]
     [--blocks 1] [--dilation-cycle 1] [--encoder-hidden 0] [--encoder-loops 4] [--encoder-blocks 2]
     and the --seed (42) of its first weights and of the order of the utterances.";
@@ -325,10 +326,15 @@ fn train(flags: &Flags) -> Result<(), Error> {
     let start = Instant::now();
     let (train_ac, train_dur) = load(flags.required("--cache")?)?;
     let (eval_ac, eval_dur) = load(flags.required("--eval-cache")?)?;
+    let test_ac = match flags.get("--test-cache") {
+        Some(path) => load(path)?.0,
+        None => Vec::new(),
+    };
     println!(
-        "{} + {} utterances | read in {:.1}s",
+        "{} + {} + {} utterances | read in {:.1}s",
         train_ac.len(),
         eval_ac.len(),
+        test_ac.len(),
         start.elapsed().as_secs_f64()
     );
     let threads = flags.or("--threads", default_num_threads())?;
@@ -366,28 +372,36 @@ fn train(flags: &Flags) -> Result<(), Error> {
     };
     let loss = AcousticLossWeights::default();
     let evaluate = |model: &StudentAcousticModel, step: &str| {
-        let start = Instant::now();
-        let e: EvalMetrics = student::evaluate(model, &eval_ac, &loss, threads);
-        println!(
-            "{step} | eval_loss={:.4} | causal_lsd={:.2} dB | noise_lsd={:.2} dB | f0_rmse={:.1} cents | evaluated in {:.1}s",
-            e.weighted_loss,
-            e.causal_lsd_db,
-            e.noise_lsd_db,
-            e.f0_rmse_cents,
-            start.elapsed().as_secs_f64()
-        );
+        for (split, samples) in [("eval", &eval_ac), ("test", &test_ac)] {
+            if samples.is_empty() {
+                continue;
+            }
+            let start = Instant::now();
+            let e: EvalMetrics = student::evaluate(model, samples, &loss, threads);
+            println!(
+                "{step} | {split}_loss={:.4} | causal_lsd={:.2} dB | noise_lsd={:.2} dB | f0_rmse={:.1} cents | evaluated in {:.1}s",
+                e.weighted_loss,
+                e.causal_lsd_db,
+                e.noise_lsd_db,
+                e.f0_rmse_cents,
+                start.elapsed().as_secs_f64()
+            );
+        }
     };
+    let out_i8 = flags.get("--out-i8").map(Path::new);
     let start = Instant::now();
     let every = flags.or("--eval-every", 2000)?;
     let acoustic = student::train(&gpu, model_cfg, &train_ac, cfg, &loss, every, |p| {
         evaluate(p.model, &format!("step {}", p.step));
-        save(p.model, &out.with_extension(format!("step{}.kkts", p.step)), QuantKind::F16)
+        let at_step = |path: &Path| path.with_extension(format!("step{}.kkts", p.step));
+        save(p.model, &at_step(out), QuantKind::F16)?;
+        out_i8.map_or(Ok(()), |path| save(p.model, &at_step(path), QuantKind::I8))
     })?;
     println!("acoustic | {:.1}s", start.elapsed().as_secs_f64());
     evaluate(&acoustic, "final");
     save(&acoustic, out, QuantKind::F16)?;
-    if let Some(path) = flags.get("--out-i8") {
-        save(&acoustic, Path::new(path), QuantKind::I8)?;
+    if let Some(path) = out_i8 {
+        save(&acoustic, path, QuantKind::I8)?;
     }
     Ok(())
 }
