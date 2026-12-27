@@ -45,4 +45,62 @@ impl AdamW {
                 self.lr * (m_hat / (v_hat.sqrt() + self.eps) + self.weight_decay * params[i]);
         }
     }
+
+    /// Everything a run needs to go on from here, as little-endian words.
+    pub fn snapshot(&self, params: &[f32], running_loss: f32, total_steps: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + params.len() * 12);
+        out.extend_from_slice(&(total_steps as u32).to_le_bytes());
+        out.extend_from_slice(&self.step_num.to_le_bytes());
+        out.extend_from_slice(&running_loss.to_le_bytes());
+        for v in params.iter().chain(&self.m).chain(&self.v) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Takes over a [`snapshot`](Self::snapshot) and returns its step and running loss. A snapshot of
+    /// another model or of a run of another length is left alone.
+    pub fn restore(
+        &mut self,
+        params: &mut [f32],
+        saved: &[u8],
+        total_steps: usize,
+    ) -> Option<(usize, f32)> {
+        let (words, rest) = saved.as_chunks::<4>();
+        let n = params.len();
+        if !rest.is_empty()
+            || words.len() != 3 + 3 * n
+            || u32::from_le_bytes(words[0]) as usize != total_steps
+        {
+            return None;
+        }
+        self.step_num = u32::from_le_bytes(words[1]);
+        let mut values = words[3..].iter().map(|&w| f32::from_le_bytes(w));
+        for slot in params.iter_mut().chain(&mut self.m).chain(&mut self.v) {
+            *slot = values.next()?;
+        }
+        Some((self.step_num as usize, f32::from_le_bytes(words[2])))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restored_run_takes_the_same_steps() {
+        let grads = [0.3, -0.2, 0.05];
+        let mut opt = AdamW::new(3, 1e-2, 0.0);
+        let mut params = [1.0f32, 2.0, 3.0];
+        opt.step(&mut params, &grads);
+        let saved = opt.snapshot(&params, 0.5, 10);
+        opt.step(&mut params, &grads);
+
+        let mut other = AdamW::new(3, 1e-2, 0.0);
+        let mut again = [0.0f32; 3];
+        assert_eq!(other.restore(&mut again, &saved, 11), None);
+        assert_eq!(other.restore(&mut again, &saved, 10), Some((1, 0.5)));
+        other.step(&mut again, &grads);
+        assert_eq!(again, params);
+    }
 }
