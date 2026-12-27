@@ -1,6 +1,6 @@
 # ADR-0005: 日本語 G2P パイプライン・例外辞書形式 (`KKGD`)・韻律編集可能 IR
 
-- **Status**: Proposed
+- **Status**: Proposed（Stage 2 は 0009 で置き換え。Stage 3 は次の段階）
 - **Date**: 2026-12-26
 - **Author**: Antigravity
 
