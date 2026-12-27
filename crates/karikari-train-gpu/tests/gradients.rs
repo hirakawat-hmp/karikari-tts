@@ -4,6 +4,8 @@
 //! Needs a Vulkan, Metal or DirectX 12 adapter; Mesa's lavapipe will do. The shaders run with bounds
 //! checks on, and once without.
 
+use std::sync::LazyLock;
+
 use karikari_core::ACOUSTIC_DIM;
 use karikari_train::ablation::{
     AcousticSample, ArchKind, StudentAcousticModel, StudentConfig, TrainConfig,
@@ -18,6 +20,10 @@ use karikari_train_gpu::engine::{Batch, Capacity, Engine, Gpu, Rows};
 use karikari_train_gpu::graph::{After, Graph, Quant};
 use karikari_train_gpu::kernels::Tuning;
 use karikari_train_gpu::student;
+
+/// One for all tests, which run at the same time. The Vulkan loader names objects by walking its lists of
+/// instances and devices without a lock, and crashes if another thread is creating one meanwhile.
+static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new().expect("an adapter"));
 
 struct Random(u64);
 
@@ -100,7 +106,6 @@ fn stirred(cfg: StudentConfig) -> StudentAcousticModel {
 
 #[test]
 fn gradients_match_the_cpu_engine() {
-    let gpu = Gpu::new().expect("an adapter");
     let samples: Vec<_> =
         [37, 1, 80, 13, 5].iter().enumerate().map(|(i, &n)| sample(n, i as u64 + 1)).collect();
     let batch = student::batch(&samples.iter().collect::<Vec<_>>());
@@ -117,7 +122,7 @@ fn gradients_match_the_cpu_engine() {
         let mut model = stirred(config(arch, blocks));
         let (loss, want) = reference(&mut model, &samples);
         let graph = student::graph(&model, &AcousticLossWeights::default());
-        let mut engine = Engine::new(&gpu, &graph, &capacity, tuning, checks).unwrap();
+        let mut engine = Engine::new(&GPU, &graph, &capacity, tuning, checks).unwrap();
         // Twice: nothing of the first run may be left in the second.
         engine.gradients(&batch).unwrap();
         let (got_loss, got) = engine.gradients(&batch).unwrap();
@@ -133,12 +138,11 @@ fn gradients_match_the_cpu_engine() {
 
 #[test]
 fn steps_match_the_cpu_engine() {
-    let gpu = Gpu::new().expect("an adapter");
     let samples: Vec<_> = (0..6).map(|i| sample(20 + 9 * i, i as u64 + 11)).collect();
     let mut model = StudentAcousticModel::new(config(ArchKind::HybridConvBiRgLruBit158, 1));
     let graph = student::graph(&model, &AcousticLossWeights::default());
     let capacity = student::capacity(&samples, 3);
-    let mut engine = Engine::new(&gpu, &graph, &capacity, Tuning::default(), true).unwrap();
+    let mut engine = Engine::new(&GPU, &graph, &capacity, Tuning::default(), true).unwrap();
     engine.adam.weight_decay = 0.01;
 
     let mut params = vec![0.0; model.param_count()];
@@ -168,13 +172,12 @@ fn steps_match_the_cpu_engine() {
 
 #[test]
 fn a_run_matches_the_cpu_run() {
-    let gpu = Gpu::new().expect("an adapter");
     let samples: Vec<_> = (0..10).map(|i| sample(12 + 7 * i, i as u64 + 31)).collect();
     let cfg = config(ArchKind::HybridConvBiRgLruBit158, 1);
     let train = TrainConfig { epochs: 3, batch_size: 4, num_threads: 2, ..TrainConfig::default() };
     let loss = AcousticLossWeights::default();
     let (want, _) = run_ablation_experiment("cpu", cfg, &samples, &[], train, &loss, None);
-    let got = student::train(&gpu, cfg, &samples, train, &loss).unwrap();
+    let got = student::train(&GPU, cfg, &samples, train, &loss).unwrap();
     let flat = |m: &StudentAcousticModel| {
         let mut v = vec![0.0; m.param_count()];
         m.copy_params_to(&mut v);
@@ -189,7 +192,6 @@ fn a_run_matches_the_cpu_run() {
 #[test]
 fn other_shapes_match_finite_differences() {
     const C: usize = 8;
-    let gpu = Gpu::new().expect("an adapter");
     let mut r = Random(5);
     let mut g = Graph::new();
     let mut p = |g: &mut Graph, rows: usize, cols: usize| {
@@ -242,7 +244,7 @@ fn other_shapes_match_finite_differences() {
         owner,
     };
     let capacity = Capacity { rows: vec![8, 21], sequences: 2 };
-    let mut engine = Engine::new(&gpu, &g, &capacity, Tuning::default(), true).unwrap();
+    let mut engine = Engine::new(&GPU, &g, &capacity, Tuning::default(), true).unwrap();
     let (_, grads) = engine.gradients(&batch).unwrap();
     let start = engine.params().unwrap();
     let eps = 1e-2;
@@ -266,12 +268,11 @@ fn other_shapes_match_finite_differences() {
 
 #[test]
 fn a_batch_that_does_not_fit_is_refused() {
-    let gpu = Gpu::new().expect("an adapter");
     let samples = [sample(20, 1), sample(30, 2)];
     let model = StudentAcousticModel::new(config(ArchKind::LoopedConvBit158, 1));
     let graph = student::graph(&model, &AcousticLossWeights::default());
     let capacity = student::capacity(&samples, 1);
-    let mut engine = Engine::new(&gpu, &graph, &capacity, Tuning::default(), true).unwrap();
+    let mut engine = Engine::new(&GPU, &graph, &capacity, Tuning::default(), true).unwrap();
     assert!(engine.step(&student::batch(&[&samples[0], &samples[1]]), 0.0).is_err());
     let mut wrong = student::batch(&[&samples[0]]);
     wrong.domains[0].ids[0][3] = 10_000;

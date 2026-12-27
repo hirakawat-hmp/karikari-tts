@@ -29,6 +29,9 @@ pub struct Gpu {
 
 impl Gpu {
     /// The fastest adapter, or the one that `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` ask for.
+    ///
+    /// Do not call it on several threads at once: with debug assertions on, wgpu names its objects, which
+    /// the Vulkan loader does not guard against instances and devices that are being created.
     pub fn new() -> Result<Self, Error> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         if let Some(backends) = wgpu::Backends::from_env() {
