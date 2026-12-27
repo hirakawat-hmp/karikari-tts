@@ -23,3 +23,11 @@ Files in this repository derived from external sources:
   Tatoeba (https://tatoeba.org, CC BY 2.0 FR), Japanese Wikipedia (CC BY-SA 4.0) and the
   sentences of the distillation corpus; no sentence is contained in the file.
   tools/g2p/build_lexicon.py and `karikari build-dict` rebuild it.
+
+Files attached to releases that are derived from external sources:
+
+- teacher-*.kktc and teacher-ids.jsonl.gz, the teacher data made by tools/teacher-data. The
+  acoustic frames are the output of chibi-tts and the readings are the output of chibi-yomi
+  (https://github.com/simulacra-inc/chibi-yomi), both by Simulacra Inc. under Apache-2.0. The
+  sentences are the corpus of chibi-tts and those in tools/teacher-data/corpus, all CC0-1.0.
+  tools/teacher-data/fetch.sh names the exact versions.

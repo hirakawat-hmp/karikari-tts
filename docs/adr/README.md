@@ -13,6 +13,7 @@
 | [0005](0005-japanese-g2p-architecture.md) | 超小型日本語 G2P（規則エンジン・ゼロコピー圧縮辞書 `KKGD`・1.58-bit 推定器） | Proposed |
 | [0006](0006-acoustic-architecture-ablation-results.md) | Phase 2 音響モデル・アーキテクチャアブレーション実測と勝者選定 | Accepted |
 | [0007](0007-kkts-bundle-and-e2e-engine-verification.md) | `.kkts` 統合バイナリ形式・純 Rust エンドツーエンド推論エンジン・WASM 総容量検証 | Accepted |
+| [0008](0008-teacher-data-on-github-actions.md) | 教師データを GitHub Actions で作り、データセットとして公開する | Proposed |
 
 ## 運用ルール
 
