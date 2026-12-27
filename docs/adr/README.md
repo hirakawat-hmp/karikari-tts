@@ -18,6 +18,7 @@
 | [0010](0010-corpus-distillation-and-perceptual-loss.md) | 読みつきコーパスからの蒸留と、耳に合わせた損失 | Accepted |
 | [0011](0011-fast-teacher-inference.md) | 教師の推論を、元の重みと計算のまま速くする | Proposed |
 | [0011](0011-token-encoder-and-dilation.md) | 文字の側の層と、間隔を広げた畳み込み | Proposed |
+| [0013](0013-training-on-github-actions.md) | 声のモデルの学習を GitHub Actions で回す | Proposed |
 | [0014](0014-wgpu-training-engine.md) | wgpu による GPU 学習エンジンの試作 (`karikari-train-gpu`) | Proposed |
 
 ## 運用ルール

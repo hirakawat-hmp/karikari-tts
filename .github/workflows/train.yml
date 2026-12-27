@@ -1,0 +1,92 @@
+name: Train
+
+# Trains the voice model on a published dataset. Run by hand alone, and publishes nothing: the weights, their settings,
+# the measurements and some speech stay as the artifact `model`. See tools/train/README.md.
+on:
+  workflow_dispatch:
+    inputs:
+      dataset:
+        description: The release of the data to learn from
+        type: string
+        default: dataset-v1
+      options:
+        description: The shape of the model and other options of `karikari train-kkts`
+        type: string
+        default: --arch causal --blocks 1
+      epochs:
+        description: Rounds through the data
+        type: number
+        default: 10
+      minutes:
+        description: The minutes after which a job hands over to the next one (at most 330)
+        type: number
+        default: 330
+
+run-name: Train on ${{ inputs.dataset }}, ${{ inputs.epochs }} epochs (${{ inputs.options }})
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # A job may take 6 hours. Each part goes on from the state of the one before, and has nothing to do once the training
+  # is finished. If the last part is not enough either, running the failed job again goes on from there.
+  train:
+    name: train (part ${{ matrix.part }})
+    strategy:
+      max-parallel: 1
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v7
+      # A pattern finds nothing in the first part, where a name would fail.
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: state
+          path: state
+          merge-multiple: true
+      - name: See how far the training is
+        id: before
+        run: |
+          [ ! -e state/finished ] || echo "finished=true" >> "$GITHUB_OUTPUT"
+          ls -l state 2>/dev/null || echo "Nothing yet"
+      - name: Train
+        id: train
+        if: ${{ !steps.before.outputs.finished }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DATASET: ${{ inputs.dataset }}
+          OPTIONS: ${{ inputs.options }}
+          EPOCHS: ${{ inputs.epochs }}
+          MINUTES: ${{ inputs.minutes }}
+        run: tools/train/train.sh state model
+      - name: Keep the state
+        if: ${{ !cancelled() && steps.train.conclusion != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: state
+          path: state
+          overwrite: true
+          retention-days: 7
+      - name: Keep the model
+        if: ${{ steps.train.outputs.finished }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: model
+          path: model
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Ask for more time
+        if: ${{ matrix.part == 4 && !steps.before.outputs.finished && !steps.train.outputs.finished }}
+        run: |
+          echo "::error::Not finished. Re-run the failed jobs to go on from here."
+          exit 1
