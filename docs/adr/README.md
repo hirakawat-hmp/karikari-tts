@@ -19,6 +19,7 @@
 | [0011](0011-fast-teacher-inference.md) | 教師の推論を、元の重みと計算のまま速くする | Proposed |
 | [0012](0012-token-encoder-and-dilation.md) | 文字の側の層と、間隔を広げた畳み込み | Proposed |
 | [0013](0013-training-on-github-actions.md) | 声のモデルの学習を GitHub Actions で回す | Proposed |
+| [0014](0014-wgpu-training-engine.md) | wgpu による GPU 学習エンジンの試作 (`karikari-train-gpu`) | Proposed |
 | [0016](0016-integer-kernels-and-simd-math.md) | 8ビット整数の行列計算と、まとめて計算する初等関数 | Proposed |
 
 ## 運用ルール

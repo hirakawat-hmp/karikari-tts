@@ -6,6 +6,8 @@ members = [
     "crates/karikari-train",
     "crates/karikari-cli",
 ]
+# Its own workspace, so that wgpu stays out of every other build and lock file.
+exclude = ["crates/karikari-train-gpu"]
 resolver = "3"
 
 [workspace.package]
