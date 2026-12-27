@@ -7,7 +7,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-chibi-tts-rs = { git = "https://github.com/hirakawat-hmp/chibi-tts-rs", rev = "db7f420047e416ca2e80a61620f6134691893dff", default-features = false }
+chibi-tts-rs = { git = "https://github.com/hirakawat-hmp/chibi-tts-rs", rev = "4e8eab00d919bddaa7399c5f3835c37466e70347", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

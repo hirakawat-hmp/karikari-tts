@@ -27,3 +27,7 @@ karikari train-kkts --cache train.kktc --eval-cache teacher-validation.kktc --ou
 tools/teacher-data/make.sh out        # 全部
 tools/teacher-data/make.sh out 20     # split ごとに20文だけ
 ```
+
+## 本家と突き合わせる
+
+[`compare.py`](compare.py) が、できた教師データの各文を本家 chibi-tts の PyTorch の実装でも計算し、継続長と特徴量の差を出します。継続長が違うか、差が大きければ失敗します。推論を変えたときに使います。使い方はファイルの先頭にあります。
