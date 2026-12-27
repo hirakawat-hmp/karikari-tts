@@ -1,8 +1,7 @@
 //! Zero-dependency `#![no_std]` runtime for the winning ADR-0006 acoustic model:
 //! **Candidate B (Causal) `HybridConvRgLruBit158`**.
 //!
-//! Uses Track 4's Method-of-Four-Russians `ternary5_matvec` kernel for the 1.58-bit
-//! pointwise FFN layers, `F16` weights for small layers (`DepthwiseConv1d`, per-loop
+//! Uses [`TernaryMatrix`] with 8-bit integer inputs for the 1.58-bit pointwise FFN layers, `F16` weights for small layers (`DepthwiseConv1d`, per-loop
 //! `RgLru`, `RmsNorm`, per-loop `FiLM`, embeddings), and either `F16` or per-row `I8`
 //! for the 135-dim acoustic output head.
 
@@ -12,9 +11,9 @@ use alloc::vec::Vec;
 use karikari_core::QuantKind;
 use karikari_core::quant::{f16_to_f32, ternary5_byte_len};
 
-use crate::bitlinear::ternary5_matvec;
+use crate::bitlinear::TernaryMatrix;
 use crate::duration::ExpandedFrames;
-use crate::math::{expf, lnf, sqrtf};
+use crate::math::{exp_lane, expf, lnf, sigmoid_lane, sqrt_lane, sqrtf};
 
 /// Fixed binary header size for `SectionKind::AcousticModel`.
 pub const ACOUSTIC_SECTION_HEADER_SIZE: usize = 24;
@@ -79,10 +78,8 @@ pub(crate) struct BlockWeights {
     pub dw_weight: Vec<f32>,
     pub dw_bias: Vec<f32>,
     pub norm_gamma: Vec<f32>,
-    pub expand_packed: Vec<u8>,
-    pub expand_scale: f32,
-    pub project_packed: Vec<u8>,
-    pub project_scale: f32,
+    pub expand: TernaryMatrix,
+    pub project: TernaryMatrix,
 }
 
 /// How many frames apart the convolution of a step looks: 1, 2, 4, ... for successive rounds through the
@@ -128,16 +125,6 @@ pub struct AcousticModel {
     frame_pos_weight: Vec<f32>,
     frame_pos_bias: Vec<f32>,
     head: OutputHead,
-}
-
-#[inline]
-pub(crate) fn sigmoidf(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + expf(-x))
-    } else {
-        let e = expf(x);
-        e / (1.0 + e)
-    }
 }
 
 #[inline]
@@ -239,16 +226,44 @@ pub(crate) fn rglru_forward(
         let t = if reversed { seq_len - 1 - i } else { i };
         let x_t = &x[t * channels..(t + 1) * channels];
         let y_t = &mut out[t * channels..(t + 1) * channels];
-        for c in 0..channels {
-            let xc = x_t[c];
-            let r = sigmoidf(w.w_r[c] * xc + w.b_r[c]);
-            let ig = sigmoidf(w.w_i[c] * xc + w.b_i[c]);
-            let a = expf(w.neg_c_softplus_a[c] * r);
-            let s = sqrtf((1.0 - a * a) + RGLRU_SQRT_EPS);
-            let h = a * state[c] + s * (ig * xc);
-            state[c] = h;
-            y_t[c] = h;
-        }
+        rglru_frame(x_t, &w.w_r, &w.b_r, &w.w_i, &w.b_i, &w.neg_c_softplus_a, state, y_t);
+    }
+}
+
+/// One frame of [`rglru_forward`]. The slices are separate arguments so that the compiler knows
+/// that they do not overlap, and can use SIMD over the channels.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+#[optimize(speed)]
+fn rglru_frame(
+    x: &[f32],
+    w_r: &[f32],
+    b_r: &[f32],
+    w_i: &[f32],
+    b_i: &[f32],
+    neg_a: &[f32],
+    state: &mut [f32],
+    out: &mut [f32],
+) {
+    let n = x.len();
+    let (w_r, b_r, w_i, b_i) = (&w_r[..n], &b_r[..n], &w_i[..n], &b_i[..n]);
+    let (neg_a, state, out) = (&neg_a[..n], &mut state[..n], &mut out[..n]);
+    for c in 0..n {
+        let r = sigmoid_lane(w_r[c] * x[c] + b_r[c]);
+        let input = sigmoid_lane(w_i[c] * x[c] + b_i[c]) * x[c];
+        let a = exp_lane(neg_a[c] * r);
+        let s = sqrt_lane((1.0 - a * a) + RGLRU_SQRT_EPS);
+        state[c] = a * state[c] + s * input;
+        out[c] = state[c];
+    }
+}
+
+/// `x * sigmoid(x)` for each value.
+#[inline(never)]
+#[optimize(speed)]
+fn silu(x: &mut [f32]) {
+    for v in x {
+        *v *= sigmoid_lane(*v);
     }
 }
 
@@ -286,11 +301,13 @@ impl Trunk {
         let project_bytes = c.checked_mul(ternary5_byte_len(h))?;
         let mut blocks = Vec::with_capacity(num_blocks);
         for _ in 0..num_blocks {
+            let mut matrix = |len, rows, cols| {
+                let packed = read_bytes(bytes, cursor, len)?;
+                Some(TernaryMatrix::unpack(packed, read_f32_le(bytes, cursor)?, rows, cols))
+            };
             blocks.push(BlockWeights {
-                expand_packed: read_bytes(bytes, cursor, expand_bytes)?.to_vec(),
-                expand_scale: read_f32_le(bytes, cursor)?,
-                project_packed: read_bytes(bytes, cursor, project_bytes)?.to_vec(),
-                project_scale: read_f32_le(bytes, cursor)?,
+                expand: matrix(expand_bytes, h, c)?,
+                project: matrix(project_bytes, c, h)?,
                 dw_weight: Vec::new(),
                 dw_bias: Vec::new(),
                 norm_gamma: Vec::new(),
@@ -338,6 +355,7 @@ impl Trunk {
         let mut normed = vec![0.0f32; c];
         let mut hidden = vec![0.0f32; h];
         let mut proj = vec![0.0f32; c];
+        let mut rounded = Vec::new();
 
         for (step, (rglru, film)) in self.rglrus.iter().zip(&self.films).enumerate() {
             let block = &self.blocks[step % self.blocks.len()];
@@ -363,25 +381,9 @@ impl Trunk {
                     *m += r;
                 }
                 rmsnorm_frame(&mixed[row.clone()], &block.norm_gamma, &mut normed);
-                ternary5_matvec(
-                    &block.expand_packed,
-                    block.expand_scale,
-                    h,
-                    c,
-                    &normed,
-                    &mut hidden,
-                );
-                for v in &mut hidden {
-                    *v *= sigmoidf(*v);
-                }
-                ternary5_matvec(
-                    &block.project_packed,
-                    block.project_scale,
-                    c,
-                    h,
-                    &hidden,
-                    &mut proj,
-                );
+                block.expand.matvec(&normed, &mut rounded, &mut hidden);
+                silu(&mut hidden);
+                block.project.matvec(&hidden, &mut rounded, &mut proj);
                 let dst = &mut cur[row];
                 for ch in 0..c {
                     dst[ch] += (1.0 + film.gamma[ch]) * proj[ch] + film.beta[ch];

@@ -41,4 +41,4 @@ trim-paths = "all"
 
 [profile.wasm-release]
 inherits = "release"
-opt-level = "z"
+opt-level = 2 # "z" and "s" leave the loops without SIMD

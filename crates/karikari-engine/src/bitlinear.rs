@@ -10,7 +10,10 @@
 //! groups occupy `16 * 256 * 4 = 16 KiB`, staying resident in L1 data cache across
 //! native CPUs and WebAssembly.
 
-use karikari_core::quant::ternary5_byte_len;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use karikari_core::quant::{ternary5_byte_len, unpack_ternary5};
 
 const TILE_GROUPS: usize = 16;
 
@@ -288,6 +291,129 @@ fn ternary5_matvec_tiny_rows(
     }
 }
 
+/// How weights and rounded inputs are stored: the form that the target multiplies fastest.
+/// AArch64 and WebAssembly multiply bytes, and baseline x86-64 only 16-bit integers.
+#[cfg(not(target_arch = "x86_64"))]
+type Int = i8;
+#[cfg(target_arch = "x86_64")]
+type Int = i16;
+
+/// Columns are padded to a multiple of this, so that the sums need no remainder loop.
+const DOT_LANES: usize = 32;
+
+/// A ternary matrix for inputs that are rounded to 8-bit integers.
+///
+/// The weights are unpacked to an integer each when the model is loaded. The products are then plain
+/// integer sums, which the compiler turns into the integer dot product instructions of the target.
+#[derive(Debug, Clone)]
+pub struct TernaryMatrix {
+    weights: Vec<Int>,
+    scale: f32,
+    cols: usize,
+}
+
+impl TernaryMatrix {
+    /// Unpacks rows of `Ternary5`.
+    #[optimize(size)]
+    pub fn unpack(packed_rows: &[u8], scale: f32, rows: usize, cols: usize) -> Self {
+        let (row_bytes, stride) = (ternary5_byte_len(cols), cols.next_multiple_of(DOT_LANES));
+        let mut weights = vec![0; rows * stride];
+        let mut trits = vec![0i8; cols];
+        if cols > 0 {
+            for (row, packed) in
+                weights.chunks_exact_mut(stride).zip(packed_rows.chunks_exact(row_bytes))
+            {
+                unpack_ternary5(packed, &mut trits);
+                for (w, &t) in row.iter_mut().zip(&trits) {
+                    *w = Int::from(t);
+                }
+            }
+        }
+        Self { weights, scale, cols }
+    }
+
+    /// Computes `out = W * x`, with `x` rounded to `-127..=127` times one factor.
+    /// `rounded` is scratch space.
+    #[optimize(speed)]
+    pub fn matvec(&self, x: &[f32], rounded: &mut Vec<Int>, out: &mut [f32]) {
+        assert_eq!(x.len(), self.cols, "input vector length mismatch");
+        let peak = max_abs(x);
+        if peak == 0.0 || !peak.is_finite() {
+            out.fill(0.0);
+            return;
+        }
+        let stride = self.cols.next_multiple_of(DOT_LANES);
+        assert_eq!(self.weights.len(), out.len() * stride, "output vector length mismatch");
+        rounded.clear();
+        rounded.resize(stride, 0);
+        round_to_i8(x, 127.0 / peak, rounded);
+
+        let scale = self.scale * (peak / 127.0);
+        for (o, row) in out.iter_mut().zip(self.weights.chunks_exact(stride)) {
+            *o = dot(row, rounded) as f32 * scale;
+        }
+    }
+}
+
+#[inline(never)]
+#[optimize(speed)]
+fn max_abs(x: &[f32]) -> f32 {
+    let mut lanes = [0.0f32; 8];
+    let (chunks, rest) = x.as_chunks::<8>();
+    for chunk in chunks {
+        for (m, v) in lanes.iter_mut().zip(chunk) {
+            *m = if v.abs() > *m { v.abs() } else { *m };
+        }
+    }
+    rest.iter().chain(&lanes).fold(0.0, |m, v| m.max(v.abs()))
+}
+
+#[inline(never)]
+#[optimize(speed)]
+fn round_to_i8(x: &[f32], factor: f32, out: &mut [Int]) {
+    for (q, &v) in out.iter_mut().zip(x) {
+        // Adding 1.5 * 2^23 leaves the nearest integer in the low bits.
+        *q = (v * factor + 12_582_912.0).to_bits() as Int;
+    }
+}
+
+/// The compiler turns this into `sdot` on AArch64 with `dotprod`, and `pmaddwd` on x86-64.
+#[cfg(not(target_feature = "simd128"))]
+#[inline(always)]
+fn dot(a: &[Int], b: &[Int]) -> i32 {
+    let mut sum = 0i32;
+    for (a, b) in a.as_chunks::<DOT_LANES>().0.iter().zip(b.as_chunks::<DOT_LANES>().0) {
+        for i in 0..DOT_LANES {
+            sum += i32::from(a[i]) * i32::from(b[i]);
+        }
+    }
+    sum
+}
+
+/// Written out for WebAssembly, where the compiler does not find a fast form by itself.
+#[cfg(target_feature = "simd128")]
+#[inline]
+fn dot(a: &[Int], b: &[Int]) -> i32 {
+    use core::arch::wasm32::*;
+    // SAFETY: the reference covers the 16 bytes, and WebAssembly loads need no alignment.
+    let load = |v: &[i8; 16]| unsafe { v128_load(v.as_ptr().cast()) };
+    let mut total = i32x4_splat(0);
+    // A lane gets two products of at most 127 per 16 columns, so 2,048 columns fit in 16 bits.
+    for (a, b) in a.chunks(2048).zip(b.chunks(2048)) {
+        let mut sum = i16x8_splat(0);
+        for (a, b) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
+            let (a, b) = (load(a), load(b));
+            sum = i16x8_add(sum, i16x8_extmul_low_i8x16(a, b));
+            sum = i16x8_add(sum, i16x8_extmul_high_i8x16(a, b));
+        }
+        total = i32x4_add(total, i32x4_extadd_pairwise_i16x8(sum));
+    }
+    i32x4_extract_lane::<0>(total)
+        + i32x4_extract_lane::<1>(total)
+        + i32x4_extract_lane::<2>(total)
+        + i32x4_extract_lane::<3>(total)
+}
+
 /// Computes `out[r] = scale * sum_c W[r, c] * x[c]` where each row of `W` is
 /// packed as `Ternary5` (5 trits per byte, row-major, byte-aligned per row).
 ///
@@ -495,6 +621,48 @@ mod tests {
         );
         for r in 0..tiny_rows {
             assert!((got_tiny[r] - expected_tiny[r]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn ternary_matrix_is_the_exact_integer_product() {
+        let mut state = 7u32;
+        let mut next = |n: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % n
+        };
+        for (rows, cols) in [(1, 1), (3, 31), (5, 32), (9, 33), (128, 512), (2, 5000)] {
+            // The last row and input reach the largest sums.
+            let mut dense: Vec<i8> = (0..rows * cols).map(|_| next(3) as i8 - 1).collect();
+            dense[(rows - 1) * cols..].fill(1);
+            for extreme in [false, true] {
+                let ints: Vec<i32> = (0..cols)
+                    .map(|c| if c == 0 || extreme { 127 } else { next(255) as i32 - 127 })
+                    .collect();
+                let x: Vec<f32> = ints.iter().map(|&v| v as f32 * 0.25).collect();
+                let packed: Vec<u8> = dense.chunks(cols).flat_map(pack_ternary5).collect();
+                let mut got = vec![0.0; rows];
+                TernaryMatrix::unpack(&packed, 2.0, rows, cols).matvec(
+                    &x,
+                    &mut Vec::new(),
+                    &mut got,
+                );
+                for (got, row) in got.iter().zip(dense.chunks(cols)) {
+                    let sum: i32 = row.iter().zip(&ints).map(|(&w, &v)| i32::from(w) * v).sum();
+                    assert_eq!(*got, sum as f32 * 0.5, "{rows}x{cols}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ternary_matrix_of_zeros_or_infinities_gives_zeros() {
+        let packed = pack_ternary5(&[1, -1, 1]);
+        let matrix = TernaryMatrix::unpack(&packed, 1.0, 1, 3);
+        for x in [[0.0; 3], [f32::INFINITY, 1.0, 1.0]] {
+            let mut got = [9.0];
+            matrix.matvec(&x, &mut Vec::new(), &mut got);
+            assert_eq!(got, [0.0]);
         }
     }
 }
