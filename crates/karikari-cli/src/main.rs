@@ -39,7 +39,7 @@ fn print_help() {
          \x20 karikari ablate --cache <kktc> [--suite all|iso-width|iso-100k|iso-150k] [--epochs N] [--batch N] [--threads N] [--save-dir <dir>]\n\
          \x20                                                Run Phase 2 pure-Rust architecture ablation\n\
          \x20 karikari train-kkts --cache <train.kktc> --eval-cache <validation.kktc> --out <f16.kkts> [--out-i8 <i8.kkts>] [--dict <kkgd>]\n\
-         \x20                 [--arch bi|causal] [--channels N] [--hidden N] [--loops N] [--blocks N] [--dilation-cycle N] [--encoder-hidden N] [--encoder-loops N] [--encoder-blocks N] [--epochs N] [--dur-epochs N] [--batch N] [--lr X] [--threads N] [--checkpoint file]\n\
+         \x20                 [--arch bi|causal] [--channels N] [--hidden N] [--loops N] [--blocks N] [--dilation-cycle N] [--encoder-hidden N] [--encoder-loops N] [--encoder-blocks N] [--epochs N] [--dur-epochs N] [--batch N] [--lr X] [--threads N] [--seed N] [--checkpoint file]\n\
          \x20                                                Train the acoustic and duration models and export .kkts\n\
          \x20 karikari build-dict --lexicon <lexicon.tsv> --out <kkgd>\n\
          \x20                                                Pack a G2P dictionary\n\
@@ -876,7 +876,7 @@ fn train_kkts(flags: &Flags) -> Result<(), String> {
                 num_blocks: flags.number("--encoder-blocks", 2)?,
             }),
         },
-        seed: 42,
+        seed: flags.number("--seed", 42)? as u64,
     };
     let mut train_cfg = TrainConfig { epochs, batch_size, num_threads, ..TrainConfig::default() };
     if let Some(lr) = flags.get("--lr") {
@@ -1183,6 +1183,7 @@ fn main() -> ExitCode {
                 "--batch",
                 "--lr",
                 "--threads",
+                "--seed",
                 "--checkpoint",
             ],
             train_kkts,
