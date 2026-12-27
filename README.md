@@ -22,12 +22,25 @@
 
 | 部品 | 容量 | 状態 |
 |---|---:|---|
-| 声のモデル | 約80 KB | 教師データを増やして学習し直しています。構成と容量は変わることがあります（[ADR-0007](docs/adr/0007-kkts-bundle-and-e2e-engine-verification.md)） |
+| 声のモデル | 130 KB | 2つの声、yamato と mio を収録しています（[ADR-0015](docs/adr/0015-voice-weights-v0.2.0.md)） |
 | 読みの辞書 | 295 KB | 約6万語を収録しています（[ADR-0009](docs/adr/0009-dictionary-lattice-g2p.md)） |
-| プログラム（WASM） | 約141 KB | ボコーダーと読みのルールを含みます |
+| プログラム（WASM） | 150 KB | ボコーダーと読みのルールを含みます。2023年3月以降のブラウザで動きます（Chrome 91、Firefox 89、Safari 16.4 以降） |
 | 小さな読みモデル | 160 KB 以下の予定 | 計画中です。辞書にない言葉や、文脈で読みが変わる漢字を補います（[ADR-0005](docs/adr/0005-japanese-g2p-architecture.md)） |
 
-容量は圧縮前の値で、2026-12-27 時点のものです。もとにしたソフトとデータのライセンスは [NOTICE](NOTICE) にあります。
+今ある3つを合わせて 575 KB です。声のモデルと読みの辞書は、1つのファイル [`assets/ja.kkts`](assets/ja.kkts)（425 KB）にまとまっています。容量は圧縮前の値で、2026-12-27 時点のものです。もとにしたソフトとデータのライセンスは [NOTICE](NOTICE) にあります。
+
+10秒の音声を作る時間は、Apple M5 Pro の1スレッドで約29ミリ秒、同じ機械の WASM（Node.js 26）で約44ミリ秒です（[ADR-0016](docs/adr/0016-integer-kernels-and-simd-math.md)）。
+
+## 音声の見本
+
+どちらも学習に使っていない文を、`assets/ja.kkts` で文章から合成したものです。
+
+| 声 | 文 | 音声 |
+|---|---|---|
+| yamato（`--voice 0`） | 大雪の夜、峠の茶屋には、行き場をなくした旅人たちが、身を寄せ合っていた。 | [yamato.wav](samples/yamato.wav?raw=true) |
+| mio（`--voice 1`） | 吹奏楽部の兄は、重いテューバを背負って、毎朝坂道をのぼっていく。 | [mio.wav](samples/mio.wav?raw=true) |
+
+学習に使っていない199文を読ませて Whisper small に書き起こさせると、カナの誤り率は 2.6% でした。お手本の chibi-tts に正しい読みを渡すと 1.4% です（[測り方](docs/adr/0015-voice-weights-v0.2.0.md)）。
 
 ## ワークスペース構成
 
@@ -48,6 +61,10 @@
 # ツールチェーン確認 (mise 推奨)
 mise install
 rustc --version   # 1.101.0
+
+# 文章から音声を作る (--voice は 0 が yamato、1 が mio)
+cargo run --release -p karikari-cli -- synth --model assets/ja.kkts --voice 1 \
+  --text "今日は良い天気ですね。" --out hello.wav
 
 # テスト & WASM ビルド確認
 cargo test --workspace

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "karikari-cli"
-version = "0.2.0-alpha.0"
+version = "0.2.0"
 dependencies = [
  "karikari-core",
  "karikari-engine",
@@ -13,18 +13,18 @@ dependencies = [
 
 [[package]]
 name = "karikari-core"
-version = "0.2.0-alpha.0"
+version = "0.2.0"
 
 [[package]]
 name = "karikari-engine"
-version = "0.2.0-alpha.0"
+version = "0.2.0"
 dependencies = [
  "karikari-core",
 ]
 
 [[package]]
 name = "karikari-train"
-version = "0.2.0-alpha.0"
+version = "0.2.0"
 dependencies = [
  "karikari-core",
  "karikari-engine",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "karikari-wasm"
-version = "0.2.0-alpha.0"
+version = "0.2.0"
 dependencies = [
  "karikari-engine",
 ]

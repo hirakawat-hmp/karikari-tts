@@ -5,7 +5,9 @@
     python tools/listen/cer.py --corpus ids.jsonl --work <作業用ディレクトリ> \
         teacher=model.safetensors a=a.kkts b=b.kkts
 
-コーパスの validation から等間隔に 100 文を選び、2 つの声を交互に使う。継続長は各モデルの予測を使う。
+コーパスの --split (既定は validation) から等間隔に --sentences 文を選び、2 つの声を交互に使う。継続長は
+各モデルの予測を使う。.kkts の読みはコーパスのもので、--from-text を付けると .kkts の辞書で読む。教師は文を
+読めないので、いつもコーパスの読みを使う。
 モデルどうしの差には、文を選び直す 2,000 回のブートストラップで求めた 95% の範囲をつける。
 """
 
@@ -44,20 +46,24 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument("--corpus", required=True)
 parser.add_argument("--work", type=Path, required=True)
 parser.add_argument("--speak", default="target/release/examples/speak_corpus")
+parser.add_argument("--split", default="validation")
+parser.add_argument("--from-text", action="store_true")
 parser.add_argument("--sentences", type=int, default=100)
 parser.add_argument("models", nargs="+", help="名前=ファイル")
 args = parser.parse_args()
 models = dict(m.split("=", 1) for m in args.models)
 
 with open(args.corpus, encoding="utf-8") as f:
-    lines = [line for line in f if json.loads(line)["split"] == "validation"]
+    lines = [line for line in f if json.loads(line)["split"] == args.split]
+args.sentences = min(args.sentences, len(lines))
 lines = [lines[int(i * (len(lines) / args.sentences))] for i in range(args.sentences)]
 args.work.mkdir(parents=True, exist_ok=True)
 picked = args.work / "picked.jsonl"
 picked.write_text("".join(lines), encoding="utf-8")
 references = [kana(json.loads(line)["text"]) for line in lines]
 for name, path in models.items():
-    subprocess.run([args.speak, picked, path, args.work / name], check=True)
+    source = "text" if args.from_text else "tokens"
+    subprocess.run([args.speak, picked, args.split, source, path, args.work / name], check=True)
 
 whisper = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=2, num_workers=2)
 

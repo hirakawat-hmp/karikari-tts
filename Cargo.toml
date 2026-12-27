@@ -11,16 +11,16 @@ exclude = ["crates/karikari-train-gpu"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0-alpha.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
 repository = "https://github.com/hirakawat-hmp/karikari-tts"
 
 [workspace.dependencies]
-karikari-core = { version = "0.2.0-alpha.0", path = "crates/karikari-core" }
-karikari-engine = { version = "0.2.0-alpha.0", path = "crates/karikari-engine" }
-karikari-train = { version = "0.2.0-alpha.0", path = "crates/karikari-train" }
+karikari-core = { version = "0.2.0", path = "crates/karikari-core" }
+karikari-engine = { version = "0.2.0", path = "crates/karikari-engine" }
+karikari-train = { version = "0.2.0", path = "crates/karikari-train" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
