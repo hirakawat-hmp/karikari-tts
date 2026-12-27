@@ -15,6 +15,7 @@
 | [0007](0007-kkts-bundle-and-e2e-engine-verification.md) | `.kkts` 統合バイナリ形式・純 Rust エンドツーエンド推論エンジン・WASM 総容量検証 | Accepted |
 | [0009](0009-dictionary-lattice-g2p.md) | 6 万語の圧縮辞書とラティス探索による日本語 G2P (`KKGD` v2) | Accepted |
 | [0010](0010-corpus-distillation-and-perceptual-loss.md) | 読みつきコーパスからの蒸留と、耳に合わせた損失 | Accepted |
+| [0011](0011-token-encoder-and-dilation.md) | 文字の側の層と、間隔を広げた畳み込み | Proposed |
 
 ## 運用ルール
 
