@@ -6,6 +6,7 @@ pub mod ablation;
 pub mod conv;
 pub mod duration;
 pub mod export;
+pub mod forward;
 pub mod layers;
 pub mod lexicon;
 pub mod loss;
