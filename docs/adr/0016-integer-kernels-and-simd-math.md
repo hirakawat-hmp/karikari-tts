@@ -30,7 +30,12 @@
 |---|---:|---:|
 | Xeon 2.1 GHz、音響 | 181 ms | **64 ms** |
 | Xeon 2.1 GHz、ボコーダー | 87 ms | **29 ms** |
-| 同じ CPU の WASM（Node.js 22）、文章から WAV まで | 432 ms | **143 ms** |
+| Xeon の WASM（Node.js 22）、文章から WAV まで | 432 ms | **143 ms** |
+| Apple M5 Pro、音響 | 52.8 ms | **18.4 ms** |
+| Apple M5 Pro、ボコーダー | 24.6 ms | **10.5 ms** |
+| M5 Pro の WASM（Node.js 26）、文章から WAV まで | 139.1 ms | **43.7 ms** |
+
+M5 では、行列だけの速さは測っていない。
 
 Xeon での内訳（計測の命令を挟むので、合計は上の表と少し違う）。
 
