@@ -103,19 +103,11 @@ impl TtsEngine {
         seed: u64,
     ) -> Result<(Vec<f32>, SynthInfo), TtsError> {
         let durations = self.duration.predict_durations(token_ids, stress, voice_id, speed)?;
-        let expanded = expand_frames(token_ids, stress, &durations)?;
-        let frames_135 = self.acoustic.infer_frames(
-            &expanded.token_ids,
-            &expanded.stress,
-            &expanded.pos_feats,
-            voice_id,
-        )?;
-        let pcm = self.vocoder.synthesize_flat(&frames_135, expanded.num_frames, seed);
-        let info = SynthInfo {
-            num_tokens: token_ids.len(),
-            num_frames: expanded.num_frames,
-            num_samples: pcm.len(),
-        };
+        let expanded = expand_frames(&durations)?;
+        let frames_135 = self.acoustic.infer(token_ids, stress, &expanded, voice_id)?;
+        let num_frames = expanded.owners.len();
+        let pcm = self.vocoder.synthesize_flat(&frames_135, num_frames, seed);
+        let info = SynthInfo { num_tokens: token_ids.len(), num_frames, num_samples: pcm.len() };
         Ok((pcm, info))
     }
 

@@ -8,6 +8,50 @@ use karikari_engine::acoustic::ARCH_HYBRID_CONV_RGLRU_BIT158;
 
 use crate::ablation::{ArchKind, StudentAcousticModel};
 use crate::duration::StudentDurationModel;
+use crate::trunk::Trunk;
+
+fn push_f16(out: &mut Vec<u8>, slice: &[f32]) {
+    for &v in slice {
+        out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+    }
+}
+
+/// Writes a [`Trunk`] in the order that `karikari-engine` reads it. The other input weights of the model,
+/// which `inputs` writes, sit between the FFN matrices and the rest.
+#[optimize(size)]
+fn push_trunk(
+    out: &mut Vec<u8>,
+    trunk: &Trunk,
+    inputs: impl FnOnce(&mut Vec<u8>),
+) -> Result<(), &'static str> {
+    for (expand, project) in
+        trunk.export_pointwise_ternary5().ok_or("missing Ternary5 pointwise layers")?
+    {
+        for (packed, scale) in [expand, project] {
+            out.extend_from_slice(&packed);
+            out.extend_from_slice(&scale.to_le_bytes());
+        }
+    }
+    inputs(out);
+    for b in &trunk.blocks {
+        push_f16(out, &b.dw_conv.weight);
+        push_f16(out, &b.dw_conv.bias);
+    }
+    for r in &trunk.rglrus {
+        for w in [&r.w_r, &r.b_r, &r.w_i, &r.b_i, &r.a_param] {
+            push_f16(out, w);
+        }
+    }
+    for b in &trunk.blocks {
+        push_f16(out, &b.norm.gamma);
+    }
+    for f in &trunk.films {
+        push_f16(out, &f.gamma);
+        push_f16(out, &f.beta);
+    }
+    push_f16(out, &trunk.out_norm.gamma);
+    Ok(())
+}
 
 /// Serializes a trained `HybridConvRgLruBit158` acoustic model into a `SectionKind::AcousticModel`
 /// binary payload directly readable by `karikari_engine::AcousticModel::from_bytes`.
@@ -24,8 +68,6 @@ pub fn export_acoustic_section(
     if !matches!(head_quant, QuantKind::F16 | QuantKind::I8) {
         return Err("head_quant must be QuantKind::F16 or QuantKind::I8");
     }
-    let pointwise = model.export_pointwise_ternary5().ok_or("missing Ternary5 pointwise layers")?;
-
     let mut out = Vec::new();
     out.extend_from_slice(&ARCH_HYBRID_CONV_RGLRU_BIT158.to_le_bytes());
     out.extend_from_slice(&(CHIBI_VOCAB_SIZE as u16).to_le_bytes());
@@ -37,42 +79,21 @@ pub fn export_acoustic_section(
     out.extend_from_slice(&(model.config.num_loops as u16).to_le_bytes());
     out.extend_from_slice(&(ACOUSTIC_DIM as u16).to_le_bytes());
     out.push(head_quant as u8);
-    out.extend_from_slice(&[model.config.num_blocks as u8, bidirectional as u8, 0, 0, 0]);
+    out.extend_from_slice(&[
+        model.config.num_blocks as u8,
+        bidirectional as u8,
+        model.config.dilation_cycle as u8,
+        model.encoder.is_some() as u8,
+        0,
+    ]);
 
-    for (expand, project) in pointwise {
-        for (packed, scale) in [expand, project] {
-            out.extend_from_slice(&packed);
-            out.extend_from_slice(&scale.to_le_bytes());
-        }
-    }
-
-    fn push_f16(out: &mut Vec<u8>, slice: &[f32]) {
-        for &v in slice {
-            out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
-        }
-    }
-    push_f16(&mut out, &model.tok_emb.weight);
-    push_f16(&mut out, &model.stress_emb.weight);
-    push_f16(&mut out, &model.voice_emb.weight);
-    push_f16(&mut out, &model.frame_pos.weight);
-    push_f16(&mut out, &model.frame_pos.bias);
-    for b in &model.blocks {
-        push_f16(&mut out, &b.dw_conv.weight);
-        push_f16(&mut out, &b.dw_conv.bias);
-    }
-    for r in &model.rglrus {
-        let mut tmp = vec![0.0f32; r.param_count()];
-        r.copy_params_to(&mut tmp);
-        push_f16(&mut out, &tmp);
-    }
-    for b in &model.blocks {
-        push_f16(&mut out, &b.norm.gamma);
-    }
-    for f in &model.films {
-        push_f16(&mut out, &f.gamma);
-        push_f16(&mut out, &f.beta);
-    }
-    push_f16(&mut out, &model.out_norm.gamma);
+    push_trunk(&mut out, &model.trunk, |out| {
+        push_f16(out, &model.tok_emb.weight);
+        push_f16(out, &model.stress_emb.weight);
+        push_f16(out, &model.voice_emb.weight);
+        push_f16(out, &model.frame_pos.weight);
+        push_f16(out, &model.frame_pos.bias);
+    })?;
 
     match head_quant {
         QuantKind::F16 => {
@@ -89,6 +110,11 @@ pub fn export_acoustic_section(
         _ => unreachable!(),
     }
 
+    if let Some(encoder) = &model.encoder {
+        out.extend_from_slice(&(encoder.config.hidden_dim as u16).to_le_bytes());
+        out.extend_from_slice(&[encoder.config.num_loops as u8, encoder.config.num_blocks as u8]);
+        push_trunk(&mut out, encoder, |_| {})?;
+    }
     Ok(out)
 }
 
@@ -122,18 +148,26 @@ mod tests {
     use super::*;
     use karikari_core::g2p::katakana_phrases_to_chibi_input;
     use karikari_engine::TtsEngine;
+    use karikari_engine::duration::ExpandedFrames;
 
-    use crate::ablation::{AcousticSample, StudentConfig};
+    use crate::ablation::{AcousticSample, EncoderConfig, StudentConfig};
     use crate::duration::{DurationSample, DurationTrainConfig};
     use crate::teacher::UtteranceCategory;
 
     #[test]
     fn train_to_kkts_to_engine_exact_parity_f16_and_i8() {
-        check_parity(ArchKind::HybridConvRgLruBit158, 1);
-        check_parity(ArchKind::HybridConvBiRgLruBit158, 3);
+        check_parity(ArchKind::HybridConvRgLruBit158, 1, 1, None);
+        check_parity(ArchKind::HybridConvBiRgLruBit158, 3, 1, None);
+        let encoder = EncoderConfig { hidden_dim: 24, num_loops: 4, num_blocks: 2 };
+        check_parity(ArchKind::HybridConvRgLruBit158, 1, 3, Some(encoder));
     }
 
-    fn check_parity(arch: ArchKind, num_blocks: usize) {
+    fn check_parity(
+        arch: ArchKind,
+        num_blocks: usize,
+        dilation_cycle: usize,
+        encoder: Option<EncoderConfig>,
+    ) {
         let ac_cfg = StudentConfig {
             arch,
             channels: 16,
@@ -141,6 +175,8 @@ mod tests {
             kernel_size: 3,
             num_loops: 3,
             num_blocks,
+            dilation_cycle,
+            encoder,
             seed: 11,
         };
         let dur_cfg = DurationTrainConfig {
@@ -171,15 +207,21 @@ mod tests {
 
         // Build expanded sample for acoustic parity test.
         let num_frames = 12usize;
+        let tokens: Vec<usize> = toks_u16.iter().map(|&t| t as usize).collect();
+        let token_stress: Vec<usize> = stress_i8.iter().map(|&s| s.max(0) as usize).collect();
+        // Two frames for each token, so some of the last tokens have none.
+        let owners: Vec<u32> = (0..num_frames as u32).map(|t| t / 2).collect();
+        assert!(tokens.len() > num_frames / 2);
         let ac_sample = AcousticSample {
             id: 0,
             category: UtteranceCategory::Short,
             voice_id: 0,
             num_frames,
-            token_ids: (0..num_frames).map(|i| toks_u16[i % toks_u16.len()] as usize).collect(),
-            stress_ids: (0..num_frames)
-                .map(|i| stress_i8[i % stress_i8.len()].max(0) as usize)
-                .collect(),
+            token_ids: owners.iter().map(|&o| tokens[o as usize]).collect(),
+            stress_ids: owners.iter().map(|&o| token_stress[o as usize]).collect(),
+            tokens,
+            token_stress,
+            owners: owners.clone(),
             pos_feats: (0..num_frames)
                 .flat_map(|i| {
                     let r = (i as f32 + 0.5) / num_frames as f32;
@@ -216,12 +258,9 @@ mod tests {
             );
 
             // 2. Acoustic parity between karikari-train and karikari-engine
-            let frame_toks: Vec<u16> = ac_sample.token_ids.iter().map(|&t| t as u16).collect();
-            let frame_stress: Vec<i8> = ac_sample.stress_ids.iter().map(|&s| s as i8).collect();
-            let eng_ac_out = engine
-                .acoustic
-                .infer_frames(&frame_toks, &frame_stress, &ac_sample.pos_feats, 0)
-                .unwrap();
+            let frames =
+                ExpandedFrames { owners: owners.clone(), pos_feats: ac_sample.pos_feats.clone() };
+            let eng_ac_out = engine.acoustic.infer(&toks_u16, &stress_i8, &frames, 0).unwrap();
             let mean_ac_diff =
                 train_ac_out.iter().zip(&eng_ac_out).map(|(a, b)| (a - b).abs()).sum::<f32>()
                     / (train_ac_out.len() as f32);

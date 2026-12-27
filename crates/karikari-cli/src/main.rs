@@ -13,7 +13,7 @@ use karikari_engine::g2p::{Dictionary, text_to_chibi_input};
 use karikari_engine::vocoder::{DEFAULT_PEAK_LIMIT, Vocoder, encode_log_f0};
 use karikari_engine::wav::encode_pcm16;
 use karikari_train::ablation::{
-    AcousticSample, ArchKind, StudentConfig, TrainConfig, run_ablation_experiment,
+    AcousticSample, ArchKind, EncoderConfig, StudentConfig, TrainConfig, run_ablation_experiment,
 };
 use karikari_train::duration::{DurationSample, DurationTrainConfig, train_duration_model};
 use karikari_train::export::export_kkts_bundle;
@@ -39,7 +39,7 @@ fn print_help() {
          \x20 karikari ablate --cache <kktc> [--suite all|iso-width|iso-100k|iso-150k] [--epochs N] [--batch N] [--threads N] [--save-dir <dir>]\n\
          \x20                                                Run Phase 2 pure-Rust architecture ablation\n\
          \x20 karikari train-kkts --cache <train.kktc> --eval-cache <validation.kktc> --out <f16.kkts> [--out-i8 <i8.kkts>] [--dict <kkgd>]\n\
-         \x20                 [--arch bi|causal] [--channels N] [--hidden N] [--loops N] [--blocks N] [--epochs N] [--dur-epochs N] [--batch N] [--lr X] [--threads N] [--checkpoint file]\n\
+         \x20                 [--arch bi|causal] [--channels N] [--hidden N] [--loops N] [--blocks N] [--dilation-cycle N] [--encoder-hidden N] [--encoder-loops N] [--encoder-blocks N] [--epochs N] [--dur-epochs N] [--batch N] [--lr X] [--threads N] [--checkpoint file]\n\
          \x20                                                Train the acoustic and duration models and export .kkts\n\
          \x20 karikari build-dict --lexicon <lexicon.tsv> --out <kkgd>\n\
          \x20                                                Pack a G2P dictionary\n\
@@ -526,6 +526,8 @@ fn run_ablate(args: &[String]) -> ExitCode {
                     kernel_size: 7,
                     num_loops: 6,
                     num_blocks: 1,
+                    dilation_cycle: 1,
+                    encoder: None,
                     seed: 42,
                 },
             ));
@@ -541,6 +543,8 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 kernel_size: 7,
                 num_loops: 6,
                 num_blocks: 1,
+                dilation_cycle: 1,
+                encoder: None,
                 seed: 42,
             },
         ));
@@ -553,6 +557,8 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 kernel_size: 7,
                 num_loops: 6,
                 num_blocks: 1,
+                dilation_cycle: 1,
+                encoder: None,
                 seed: 42,
             },
         ));
@@ -565,6 +571,8 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 kernel_size: 7,
                 num_loops: 6,
                 num_blocks: 1,
+                dilation_cycle: 1,
+                encoder: None,
                 seed: 42,
             },
         ));
@@ -577,6 +585,8 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 kernel_size: 7,
                 num_loops: 6,
                 num_blocks: 1,
+                dilation_cycle: 1,
+                encoder: None,
                 seed: 42,
             },
         ));
@@ -591,6 +601,8 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 kernel_size: 7,
                 num_loops: 6,
                 num_blocks: 1,
+                dilation_cycle: 1,
+                encoder: None,
                 seed: 42,
             },
         ));
@@ -603,6 +615,8 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 kernel_size: 7,
                 num_loops: 6,
                 num_blocks: 1,
+                dilation_cycle: 1,
+                encoder: None,
                 seed: 42,
             },
         ));
@@ -615,6 +629,8 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 kernel_size: 7,
                 num_loops: 6,
                 num_blocks: 1,
+                dilation_cycle: 1,
+                encoder: None,
                 seed: 42,
             },
         ));
@@ -627,6 +643,8 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 kernel_size: 7,
                 num_loops: 6,
                 num_blocks: 1,
+                dilation_cycle: 1,
+                encoder: None,
                 seed: 42,
             },
         ));
@@ -849,6 +867,15 @@ fn train_kkts(flags: &Flags) -> Result<(), String> {
         kernel_size: 7,
         num_loops: flags.number("--loops", 6)?,
         num_blocks: flags.number("--blocks", 1)?,
+        dilation_cycle: flags.number("--dilation-cycle", 1)?,
+        encoder: match flags.number("--encoder-hidden", 0)? {
+            0 => None,
+            hidden_dim => Some(EncoderConfig {
+                hidden_dim,
+                num_loops: flags.number("--encoder-loops", 4)?,
+                num_blocks: flags.number("--encoder-blocks", 2)?,
+            }),
+        },
         seed: 42,
     };
     let mut train_cfg = TrainConfig { epochs, batch_size, num_threads, ..TrainConfig::default() };
@@ -1147,6 +1174,10 @@ fn main() -> ExitCode {
                 "--hidden",
                 "--loops",
                 "--blocks",
+                "--dilation-cycle",
+                "--encoder-hidden",
+                "--encoder-loops",
+                "--encoder-blocks",
                 "--epochs",
                 "--dur-epochs",
                 "--batch",
