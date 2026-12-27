@@ -3,10 +3,6 @@
 //! The loops are plain Rust over fixed-size arrays, which the compiler turns into SIMD. On x86-64 they are
 //! compiled again for AVX2 and AVX-512 and picked at run time, because the default target only has SSE2.
 
-/// Columns per packed panel of the right-hand matrix.
-const NR: usize = 32;
-/// Rows of the left-hand matrix handled at a time.
-const MR: usize = 6;
 /// Inner dimension handled at a time, so that a panel stays in the L1/L2 cache.
 const KC: usize = 256;
 
@@ -29,12 +25,12 @@ macro_rules! widest {
                 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx2,fma")]
                 #[allow(clippy::too_many_arguments)]
                 fn avx512($($arg: $ty),*) {
-                    $inner::<true>($($arg),*)
+                    $inner::<true, 16>($($arg),*)
                 }
                 #[target_feature(enable = "avx2,fma")]
                 #[allow(clippy::too_many_arguments)]
                 fn avx2($($arg: $ty),*) {
-                    $inner::<true>($($arg),*)
+                    $inner::<true, 8>($($arg),*)
                 }
                 if is_x86_feature_detected!("avx512f")
                     && is_x86_feature_detected!("avx512vl")
@@ -50,7 +46,7 @@ macro_rules! widest {
                     return unsafe { avx2($($arg),*) };
                 }
             }
-            $inner::<{ cfg!(target_arch = "aarch64") }>($($arg),*)
+            $inner::<{ cfg!(target_arch = "aarch64") }, 4>($($arg),*)
         }
     };
 }
@@ -61,24 +57,36 @@ pub fn mul_add<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
     if FMA { a.mul_add(b, c) } else { a * b + c }
 }
 
+/// `acc[r][j]` is the product of row `r` of a packed left strip and column `j` of a packed panel.
 #[inline(always)]
-fn kernel<const FMA: bool, const R: usize>(a: &[f32], panel: &[f32], acc: &mut [[f32; NR]; MR]) {
-    // Local copies keep the sums in registers.
-    let mut sums = [[0.0f32; NR]; R];
-    for (left, right) in a.as_chunks::<R>().0.iter().zip(panel.as_chunks::<NR>().0) {
-        for r in 0..R {
-            let x = left[r];
-            for j in 0..NR {
-                sums[r][j] = mul_add::<FMA>(x, right[j], sums[r][j]);
-            }
+fn kernel<const FMA: bool, const MR: usize, const NR: usize>(
+    left: &[f32],
+    panel: &[f32],
+    acc: &mut [[f32; NR]; MR],
+) {
+    // Local copies keep the sums in registers, and so does writing the rows out: the compiler leaves a
+    // loop over them as a loop, with the sums in memory, which is three times slower.
+    let mut sums = [[0.0f32; NR]; MR];
+    for (left, right) in left.as_chunks::<MR>().0.iter().zip(panel.as_chunks::<NR>().0) {
+        macro_rules! rows {
+            ($($r:literal)*) => {$(
+                if $r < MR {
+                    let x = left[$r];
+                    for (sum, &y) in sums[$r].iter_mut().zip(right) {
+                        *sum = mul_add::<FMA>(x, y, *sum);
+                    }
+                }
+            )*};
         }
+        rows!(0 1 2 3 4 5 6 7 8 9 10 11);
     }
-    acc[..R].copy_from_slice(&sums);
+    *acc = sums;
 }
 
+/// [`gemm_add`] in tiles of `MR` rows and `NR` columns, as many sums as the registers hold.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn gemm_inner<const FMA: bool>(
+fn gemm_tiled<const FMA: bool, const MR: usize, const NR: usize>(
     a: &[f32],
     a_layout: Layout,
     b: &[f32],
@@ -88,56 +96,53 @@ fn gemm_inner<const FMA: bool>(
     n: usize,
     out: &mut [f32],
 ) {
+    const { assert!(MR <= 12) };
     assert_eq!(a.len(), m * k);
     assert_eq!(b.len(), k * n);
     assert_eq!(out.len(), m * n);
-    let mut packed_a = Vec::with_capacity(m * KC.min(k));
+    let mut packed_a = vec![0.0f32; m.next_multiple_of(MR) * KC.min(k)];
     let mut panel = vec![0.0f32; NR * KC.min(k)];
     for p0 in (0..k).step_by(KC) {
         let depth = KC.min(k - p0);
-        packed_a.clear();
-        for r0 in (0..m).step_by(MR) {
+        for (r0, strip) in (0..m).step_by(MR).zip(packed_a.chunks_exact_mut(MR * depth)) {
             let rows = MR.min(m - r0);
-            for p in p0..p0 + depth {
-                for r in r0..r0 + rows {
-                    packed_a.push(match a_layout {
-                        Layout::Rows => a[r * k + p],
-                        Layout::Columns => a[p * m + r],
-                    });
+            for (p, line) in (p0..p0 + depth).zip(strip.as_chunks_mut::<MR>().0) {
+                match a_layout {
+                    Layout::Rows => {
+                        for (r, v) in line[..rows].iter_mut().enumerate() {
+                            *v = a[(r0 + r) * k + p];
+                        }
+                    }
+                    Layout::Columns => {
+                        let at = p * m + r0;
+                        line[..rows].copy_from_slice(&a[at..at + rows]);
+                    }
                 }
+                line[rows..].fill(0.0);
             }
         }
         for c0 in (0..n).step_by(NR) {
             let columns = NR.min(n - c0);
-            for (p, line) in panel.as_chunks_mut::<NR>().0.iter_mut().take(depth).enumerate() {
+            for (p, line) in (p0..p0 + depth).zip(panel.as_chunks_mut::<NR>().0) {
                 match b_layout {
                     Layout::Rows => {
-                        let at = (p0 + p) * n + c0;
+                        let at = p * n + c0;
                         line[..columns].copy_from_slice(&b[at..at + columns]);
                     }
                     Layout::Columns => {
                         for (c, v) in line[..columns].iter_mut().enumerate() {
-                            *v = b[(c0 + c) * k + p0 + p];
+                            *v = b[(c0 + c) * k + p];
                         }
                     }
                 }
                 line[columns..].fill(0.0);
             }
             let panel = &panel[..NR * depth];
-            for r0 in (0..m).step_by(MR) {
-                let rows = MR.min(m - r0);
-                let left = &packed_a[r0 * depth..(r0 + rows) * depth];
+            for (r0, strip) in (0..m).step_by(MR).zip(packed_a.chunks_exact(MR * depth)) {
                 let mut acc = [[0.0f32; NR]; MR];
-                match rows {
-                    6 => kernel::<FMA, 6>(left, panel, &mut acc),
-                    5 => kernel::<FMA, 5>(left, panel, &mut acc),
-                    4 => kernel::<FMA, 4>(left, panel, &mut acc),
-                    3 => kernel::<FMA, 3>(left, panel, &mut acc),
-                    2 => kernel::<FMA, 2>(left, panel, &mut acc),
-                    _ => kernel::<FMA, 1>(left, panel, &mut acc),
-                }
-                for (r, sums) in acc[..rows].iter().enumerate() {
-                    let at = (r0 + r) * n + c0;
+                kernel::<FMA, MR, NR>(strip, panel, &mut acc);
+                for (r, sums) in (r0..m).zip(&acc) {
+                    let at = r * n + c0;
                     for (o, s) in out[at..at + columns].iter_mut().zip(sums) {
                         *o += s;
                     }
@@ -145,6 +150,28 @@ fn gemm_inner<const FMA: bool>(
             }
         }
     }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_inner<const FMA: bool, const LANES: usize>(
+    a: &[f32],
+    a_layout: Layout,
+    b: &[f32],
+    b_layout: Layout,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: &mut [f32],
+) {
+    let gemm = match LANES {
+        16 => gemm_tiled::<FMA, 12, 32>,
+        8 => gemm_tiled::<FMA, 6, 16>,
+        // Registers of 4 lanes: 32 on AArch64, 16 elsewhere.
+        _ if cfg!(target_arch = "aarch64") => gemm_tiled::<FMA, 8, 12>,
+        _ => gemm_tiled::<FMA, 4, 8>,
+    };
+    gemm(a, a_layout, b, b_layout, m, k, n, out);
 }
 
 widest! {
@@ -179,7 +206,7 @@ pub fn sigmoid<const FMA: bool>(x: f32) -> f32 {
 }
 
 #[inline(always)]
-fn silu_inner<const FMA: bool>(x: &[f32], out: &mut [f32]) {
+fn silu_inner<const FMA: bool, const LANES: usize>(x: &[f32], out: &mut [f32]) {
     for (o, &v) in out.iter_mut().zip(x) {
         *o = v * sigmoid::<FMA>(v);
     }
@@ -191,7 +218,11 @@ widest! {
 }
 
 #[inline(always)]
-fn silu_backward_inner<const FMA: bool>(x: &[f32], grad_out: &[f32], grad_x: &mut [f32]) {
+fn silu_backward_inner<const FMA: bool, const LANES: usize>(
+    x: &[f32],
+    grad_out: &[f32],
+    grad_x: &mut [f32],
+) {
     for ((g, &v), &go) in grad_x.iter_mut().zip(x).zip(grad_out) {
         let s = sigmoid::<FMA>(v);
         *g = go * s * (1.0 + v * (1.0 - s));
@@ -204,7 +235,12 @@ widest! {
 }
 
 #[inline(always)]
-fn gate_inner<const FMA: bool>(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
+fn gate_inner<const FMA: bool, const LANES: usize>(
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
     for (((o, &x), &w), &b) in out.iter_mut().zip(x).zip(w).zip(b) {
         *o = sigmoid::<FMA>(w * x + b);
     }
@@ -216,7 +252,7 @@ widest! {
 }
 
 #[inline(always)]
-fn decay_inner<const FMA: bool>(rate: &[f32], r: &[f32], out: &mut [f32]) {
+fn decay_inner<const FMA: bool, const LANES: usize>(rate: &[f32], r: &[f32], out: &mut [f32]) {
     for ((o, &rate), &r) in out.iter_mut().zip(rate).zip(r) {
         *o = exp::<FMA>(rate * r);
     }
