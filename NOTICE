@@ -12,3 +12,14 @@ unofficial derivatives unaffiliated with Simulacra Inc.
 
 Whenever model weights or datasets derived from external sources are distributed,
 their exact provenance and licenses must be recorded here and in the corresponding ADR.
+
+Files in this repository derived from external sources:
+
+- assets/ja.kkgd, the Japanese reading and pitch accent dictionary. Its words come from the
+  dictionary of pyopenjtalk-plus 0.4.1.post11, which contains NAIST-jdic (Copyright 2009 Nara
+  Institute of Science and Technology, BSD-3-Clause) and UniDic (Copyright 2011-2017 The UniDic
+  Consortium, BSD-3-Clause), with changes under the MIT license. The full texts are in
+  assets/ja.kkgd.LICENSE. Word and class costs are statistics counted over example sentences of
+  Tatoeba (https://tatoeba.org, CC BY 2.0 FR), Japanese Wikipedia (CC BY-SA 4.0) and the
+  sentences of the distillation corpus; no sentence is contained in the file.
+  tools/g2p/build_lexicon.py and `karikari build-dict` rebuild it.
