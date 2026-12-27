@@ -54,6 +54,12 @@ impl DepthwiseConv1d {
 
     #[optimize(speed)]
     pub fn forward(&self, x: &[f32], seq_len: usize, out: &mut [f32]) {
+        self.forward_dilated(x, seq_len, 1, out);
+    }
+
+    /// Convolves frames that are `dilation` apart.
+    #[optimize(speed)]
+    pub fn forward_dilated(&self, x: &[f32], seq_len: usize, dilation: usize, out: &mut [f32]) {
         let c = self.channels;
         assert_eq!(x.len(), seq_len * c);
         assert_eq!(out.len(), seq_len * c);
@@ -63,7 +69,7 @@ impl DepthwiseConv1d {
             let y_t = &mut out[t * c..(t + 1) * c];
             y_t.copy_from_slice(&self.bias);
             for k in 0..self.kernel_size {
-                let src_t = t as isize + k as isize - pad;
+                let src_t = t as isize + (k as isize - pad) * dilation as isize;
                 if src_t >= 0 && (src_t as usize) < seq_len {
                     let st = src_t as usize;
                     let x_st = &x[st * c..(st + 1) * c];
@@ -78,6 +84,18 @@ impl DepthwiseConv1d {
 
     #[optimize(speed)]
     pub fn backward(&mut self, x: &[f32], grad_out: &[f32], seq_len: usize, grad_x: &mut [f32]) {
+        self.backward_dilated(x, grad_out, seq_len, 1, grad_x);
+    }
+
+    #[optimize(speed)]
+    pub fn backward_dilated(
+        &mut self,
+        x: &[f32],
+        grad_out: &[f32],
+        seq_len: usize,
+        dilation: usize,
+        grad_x: &mut [f32],
+    ) {
         let c = self.channels;
         assert_eq!(x.len(), seq_len * c);
         assert_eq!(grad_out.len(), seq_len * c);
@@ -91,7 +109,7 @@ impl DepthwiseConv1d {
                 self.grad_bias[ch] += go_t[ch];
             }
             for k in 0..self.kernel_size {
-                let src_t = t as isize + k as isize - pad;
+                let src_t = t as isize + (k as isize - pad) * dilation as isize;
                 if src_t >= 0 && (src_t as usize) < seq_len {
                     let st = src_t as usize;
                     let x_st = &x[st * c..(st + 1) * c];

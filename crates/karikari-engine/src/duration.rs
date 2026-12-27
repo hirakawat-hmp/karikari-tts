@@ -47,9 +47,8 @@ pub struct DurationConfig {
 /// Frame-level inputs produced by expanding token-level durations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExpandedFrames {
-    pub num_frames: usize,
-    pub token_ids: Vec<u16>,
-    pub stress: Vec<i8>,
+    /// The index of the token that each frame belongs to.
+    pub owners: Vec<u32>,
     /// Flattened `[num_frames, 3]`: `[rel, 1 - rel, log1p(dur) / 4]`.
     pub pos_feats: Vec<f32>,
 }
@@ -113,6 +112,7 @@ impl DurationModel {
             hidden_dim,
             kernel_size,
             num_loops,
+            1,
             1,
             bidirectional,
             |cursor| {
@@ -232,27 +232,19 @@ impl DurationModel {
     }
 }
 
-/// Expands token-level `(token_ids, stress, durations)` into frame-aligned acoustic inputs.
+/// Expands the `durations` of the tokens into frame-aligned acoustic inputs.
 #[optimize(speed)]
-pub fn expand_frames(
-    token_ids: &[u16],
-    stress: &[i8],
-    durations: &[u16],
-) -> Result<ExpandedFrames, DurationError> {
-    if token_ids.len() != stress.len() || token_ids.len() != durations.len() {
-        return Err(DurationError::InvalidInputLength);
-    }
+pub fn expand_frames(durations: &[u16]) -> Result<ExpandedFrames, DurationError> {
     let total_frames: usize = durations.iter().map(|&d| d as usize).sum();
     if total_frames == 0 || total_frames > MAX_TOTAL_FRAMES {
         return Err(DurationError::EmptyExpansion);
     }
 
-    let mut out_toks = Vec::with_capacity(total_frames);
-    let mut out_stress = Vec::with_capacity(total_frames);
+    let mut owners = Vec::with_capacity(total_frames);
     let mut pos_feats = Vec::with_capacity(total_frames * 3);
 
-    for i in 0..token_ids.len() {
-        let dur = durations[i] as usize;
+    for (i, &dur) in durations.iter().enumerate() {
+        let dur = dur as usize;
         if dur == 0 {
             continue;
         }
@@ -260,20 +252,14 @@ pub fn expand_frames(
         let log_dur = lnf(1.0 + dur_f) * 0.25;
         for offset in 0..dur {
             let rel = (offset as f32 + 0.5) / dur_f;
-            out_toks.push(token_ids[i]);
-            out_stress.push(stress[i]);
+            owners.push(i as u32);
             pos_feats.push(rel);
             pos_feats.push(1.0 - rel);
             pos_feats.push(log_dur);
         }
     }
 
-    Ok(ExpandedFrames {
-        num_frames: total_frames,
-        token_ids: out_toks,
-        stress: out_stress,
-        pos_feats,
-    })
+    Ok(ExpandedFrames { owners, pos_feats })
 }
 
 #[cfg(test)]
@@ -350,8 +336,8 @@ mod tests {
         assert!(d1[1] >= 7 && d1[1] <= 9);
         assert!(d2[1] < d1[1]);
 
-        let exp = expand_frames(&toks, &stress, &d1).unwrap();
-        assert_eq!(exp.num_frames, d1.iter().map(|&x| x as usize).sum::<usize>());
-        assert_eq!(exp.pos_feats.len(), exp.num_frames * 3);
+        let exp = expand_frames(&d1).unwrap();
+        assert_eq!(exp.owners.len(), d1.iter().map(|&x| x as usize).sum::<usize>());
+        assert_eq!(exp.pos_feats.len(), exp.owners.len() * 3);
     }
 }
