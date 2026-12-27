@@ -8,7 +8,8 @@ repository.workspace = true
 description = "PyTorch-free pure-Rust 1D sequence training, distillation, and 1.58-bit QAT engine"
 
 [dependencies]
-karikari-core = { path = "../karikari-core" }
+karikari-core.workspace = true
+karikari-engine.workspace = true
 
 [lints]
 workspace = true

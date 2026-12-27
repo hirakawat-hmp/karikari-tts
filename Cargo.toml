@@ -2,6 +2,7 @@
 members = [
     "crates/karikari-core",
     "crates/karikari-engine",
+    "crates/karikari-wasm",
     "crates/karikari-train",
     "crates/karikari-cli",
 ]
@@ -13,6 +14,11 @@ edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
 repository = "https://github.com/hirakawat-hmp/karikari-tts"
+
+[workspace.dependencies]
+karikari-core = { version = "0.2.0-alpha.0", path = "crates/karikari-core" }
+karikari-engine = { version = "0.2.0-alpha.0", path = "crates/karikari-engine" }
+karikari-train = { version = "0.2.0-alpha.0", path = "crates/karikari-train" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

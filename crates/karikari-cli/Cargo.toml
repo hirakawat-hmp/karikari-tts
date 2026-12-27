@@ -12,9 +12,9 @@ name = "karikari"
 path = "src/main.rs"
 
 [dependencies]
-karikari-core = { path = "../karikari-core" }
-karikari-engine = { path = "../karikari-engine" }
-karikari-train = { path = "../karikari-train" }
+karikari-core.workspace = true
+karikari-engine.workspace = true
+karikari-train.workspace = true
 
 [lints]
 workspace = true
