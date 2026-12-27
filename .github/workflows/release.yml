@@ -1,0 +1,161 @@
+name: Release
+
+# Tests on every platform, builds, and publishes a GitHub release: for a tag such as v0.2.0, or run by hand on main with
+# `publish`, which makes the tag of the version as well. Run by hand without it, it does everything but publish. The
+# data that a model learned from has releases of its own, by teacher-data.yml; `dataset` links to one of them.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dataset:
+        description: The release of the data that the model learned from, such as dataset-v1 (empty for none)
+        type: string
+        default: ""
+      publish:
+        description: Publish the version of main, and make its tag
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # What would stop the release, before anything is built.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare the version with the tag
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version $version, $GITHUB_REF_TYPE $GITHUB_REF_NAME"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "The tag is not v$version"; exit 1; }
+          elif [ "$PUBLISH" = true ]; then
+            [ "$GITHUB_REF" = refs/heads/main ] || { echo "Only main is published"; exit 1; }
+            tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" --jq '.[].ref')
+            ! grep -qx "refs/tags/v$version" <<< "$tags" || { echo "v$version is there already"; exit 1; }
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Look for the voice model
+        run: |
+          git ls-files '*.kkts' | tee models.txt
+          [ -s models.txt ] || echo "::warning::No .kkts model is in the repository, so none is attached"
+      - name: Look for the dataset
+        if: ${{ inputs.dataset != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DATASET: ${{ inputs.dataset }}
+        run: |
+          [[ "$DATASET" =~ ^dataset-v[0-9]+$ ]] || { echo "Not a dataset's tag: $DATASET"; exit 1; }
+          gh release view "$DATASET" --json url --jq .url
+
+  test:
+    name: test (${{ matrix.os }})
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --workspace --locked
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: test
+    strategy:
+      matrix:
+        include:
+          # The oldest Linux there is a runner for, so that the command starts on older systems too.
+          - { target: linux-x86_64, os: ubuntu-22.04 }
+          - { target: linux-arm64, os: ubuntu-22.04-arm }
+          - { target: macos-arm64, os: macos-15 }
+          - { target: macos-x86_64, os: macos-15-intel }
+          - { target: windows-x86_64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --release --locked -p karikari-cli
+      - name: Pack
+        run: |
+          name=karikari-tts-${{ matrix.target }}
+          mkdir "$name"
+          cp target/release/karikari "$name/" 2>/dev/null || cp target/release/karikari.exe "$name/"
+          cp README.md LICENSE NOTICE "$name/"
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$name.zip" "$name"; else tar czf "$name.tar.gz" "$name"; fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            karikari-tts-*.tar.gz
+            karikari-tts-*.zip
+          if-no-files-found: error
+
+  wasm:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo build --locked -p karikari-wasm --target wasm32-unknown-unknown --profile wasm-release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-wasm
+          path: target/wasm32-unknown-unknown/wasm-release/karikari_wasm.wasm
+          if-no-files-found: error
+
+  release:
+    needs: [check, build, wasm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          pattern: release-*
+          merge-multiple: true
+      - name: Gather the files
+        run: |
+          git ls-files -z '*.kkts' '*.LICENSE' | xargs -0 -r cp -t out
+          cp LICENSE NOTICE out/
+          (cd out && sha256sum * > SHA256SUMS && ls -l && cat SHA256SUMS)
+      - name: Publish
+        if: ${{ github.ref_type == 'tag' || inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          DATASET: ${{ inputs.dataset }}
+        run: |
+          options=(--target "$GITHUB_SHA" --generate-notes)
+          [[ "$TAG" != *-* ]] || options+=(--prerelease)
+          # The changes since the last version, not since a dataset.
+          last=$(gh release list --exclude-drafts --limit 100 --json tagName --jq '[.[].tagName | select(startswith("v"))][0] // ""')
+          [ -z "$last" ] || options+=(--notes-start-tag "$last")
+          [ -z "$DATASET" ] || options+=(--notes "Training data: [$DATASET](https://github.com/$GITHUB_REPOSITORY/releases/tag/$DATASET)")
+          gh release create "$TAG" out/* "${options[@]}"

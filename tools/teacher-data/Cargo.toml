@@ -1,0 +1,17 @@
+# 教師データの文を音素とアクセントの列にする道具。本体のワークスペースには入れない(本体は chibi-tts-rs に依存しない)。
+[package]
+name = "teacher-data"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+chibi-tts-rs = { git = "https://github.com/hirakawat-hmp/chibi-tts-rs", rev = "db7f420047e416ca2e80a61620f6134691893dff", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+debug = false
+
+[workspace]

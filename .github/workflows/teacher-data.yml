@@ -1,0 +1,67 @@
+name: Teacher data
+
+# Has chibi-tts read the sentences, for training, and publishes the data as a release of its own: dataset-v1, dataset-v2
+# and so on. Run by hand alone. A trial with `limit`, or a run on another branch than main, stops before publishing.
+# See tools/teacher-data/README.md.
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: The most sentences of each split, to try it out (0 for all)
+        type: number
+        default: 0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: teacher-data
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  make:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: data/teacher-inputs
+          key: teacher-inputs-${{ hashFiles('tools/teacher-data/fetch.sh') }}
+      - name: Make the data
+        env:
+          LIMIT: ${{ inputs.limit || 0 }}
+        run: |
+          lscpu | grep -E '^(Model name|CPU\(s\))'
+          df -h .
+          tools/teacher-data/make.sh out "$LIMIT"
+      - name: Say what was made
+        run: (echo '```'; ls -l out; echo '```') >> "$GITHUB_STEP_SUMMARY"
+      # The release keeps the data. This hands it over, and lets a failed publishing be run again.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: teacher-data
+          path: out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: make
+    if: ${{ inputs.limit == 0 && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: teacher-data
+          path: out
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/teacher-data/publish.sh out
