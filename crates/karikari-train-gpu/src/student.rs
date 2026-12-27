@@ -3,15 +3,17 @@
 use std::time::Instant;
 
 use karikari_core::ACOUSTIC_DIM;
+use karikari_engine::acoustic::step_dilation;
 use karikari_train::ablation::{
-    AcousticSample, ArchKind, StudentAcousticModel, StudentConfig, TrainConfig,
+    AcousticSample, EvalMetrics, StudentAcousticModel, StudentConfig, TrainConfig, evaluate_model,
 };
 use karikari_train::loss::AcousticLossWeights;
 use karikari_train::schedule::CosineLr;
 use karikari_train::teacher::{CHIBI_STRESS_SIZE, CHIBI_VOCAB_SIZE, CHIBI_VOICES_DEFAULT};
+use karikari_train::trunk::TrunkConfig;
 
 use crate::engine::{Batch, Capacity, Engine, Error, Gpu, Rows, STATS};
-use crate::graph::{After, Graph, Param, Quant};
+use crate::graph::{After, Domain, Graph, Param, Quant, Tensor};
 use crate::kernels::Tuning;
 
 /// `karikari_train::loss::acoustic_loss` for one frame.
@@ -71,90 +73,133 @@ fn row_loss() -> f32 {{
     )
 }
 
-/// The graph of a student model, with its current weights. The parameters are in the order of
-/// `StudentAcousticModel::copy_params_to`, so that both sides exchange flat vectors.
-pub fn graph(model: &StudentAcousticModel, loss: &AcousticLossWeights) -> Graph {
-    let StudentConfig {
-        arch, channels: c, hidden_dim: h, kernel_size, num_loops, num_blocks, ..
-    } = model.config;
-    let mut flat = vec![0.0f32; model.param_count()];
-    model.copy_params_to(&mut flat);
-    let mut rest = &flat[..];
-    let mut g = Graph::new();
-    let mut take = |g: &mut Graph, rows: usize, cols: usize, quant: Quant| -> Param {
-        let (now, later) = rest.split_at(rows * cols);
-        rest = later;
-        g.param(rows, cols, now, quant)
-    };
+/// Hands out the weights of a model in the order of `StudentAcousticModel::copy_params_to`, so that both
+/// sides exchange flat vectors.
+struct Weights<'a>(&'a [f32]);
 
-    let tokens = take(&mut g, CHIBI_VOCAB_SIZE, c, Quant::None);
-    let stress = take(&mut g, CHIBI_STRESS_SIZE, c, Quant::None);
-    let voices = take(&mut g, CHIBI_VOICES_DEFAULT, c, Quant::None);
-    let position = take(&mut g, c, 3, Quant::None);
-    let position_bias = take(&mut g, 1, c, Quant::None);
-    let convs: Vec<_> = (0..num_blocks)
-        .map(|_| (take(&mut g, kernel_size, c, Quant::None), take(&mut g, 1, c, Quant::None)))
-        .collect();
-    let recurs: Vec<_> = (0..if arch.has_rglru() { num_loops } else { 0 })
-        .map(|_| take(&mut g, 5, c, Quant::None))
-        .collect();
-    let quant = if arch.is_i4() { Quant::Int4 } else { Quant::Ternary };
-    let feeds: Vec<_> = (0..num_blocks)
+impl Weights<'_> {
+    fn take(&mut self, g: &mut Graph, rows: usize, cols: usize, quant: Quant) -> Param {
+        let now =
+            self.0.split_off(..rows * cols).expect("the graph has more weights than the model");
+        g.param(rows, cols, now, quant)
+    }
+}
+
+/// The layers of a `Trunk` on top of `x`, up to its norm.
+fn trunk(g: &mut Graph, weights: &mut Weights, cfg: &TrunkConfig, mut x: Tensor) -> Tensor {
+    let TrunkConfig { channels: c, hidden_dim: h, kernel_size, num_loops, num_blocks, .. } = *cfg;
+    let quant = if cfg.i4 { Quant::Int4 } else { Quant::Ternary };
+    let mut take = |rows, cols, quant| weights.take(g, rows, cols, quant);
+    let blocks: Vec<_> = (0..num_blocks)
         .map(|_| {
-            let gamma = take(&mut g, 1, c, Quant::None);
-            (gamma, take(&mut g, h, c, quant), take(&mut g, c, h, quant))
+            let conv = (take(kernel_size, c, Quant::None), take(1, c, Quant::None));
+            (conv, take(1, c, Quant::None), take(h, c, quant), take(c, h, quant))
         })
         .collect();
-    let films: Vec<_> = (0..num_loops).map(|_| take(&mut g, 2, c, Quant::None)).collect();
-    let out_gamma = take(&mut g, 1, c, Quant::None);
-    let head = take(&mut g, ACOUSTIC_DIM, c, Quant::None);
-    let head_bias = take(&mut g, 1, ACOUSTIC_DIM, Quant::None);
-    assert!(rest.is_empty(), "the model has weights that the graph does not know");
+    let recurs: Vec<_> =
+        (0..if cfg.rglru { num_loops } else { 0 }).map(|_| take(5, c, Quant::None)).collect();
+    let films: Vec<_> = (0..num_loops).map(|_| take(2, c, Quant::None)).collect();
+    let out_gamma = take(1, c, Quant::None);
 
-    let place = g.input(0, 3);
-    let place = g.matmul(place, position, Some(position_bias), After::Nothing);
-    let mut x = g.embed(0, &[(tokens, 0), (stress, 1), (voices, 2)], Some(place));
     for step in 0..num_loops {
-        let (weight, bias) = convs[step % num_blocks];
-        let (gamma, expand, project) = feeds[step % num_blocks];
-        let mut y = g.conv(x, weight, bias, 1);
+        let ((weight, bias), gamma, expand, project) = blocks[step % num_blocks];
+        let mut y = g.conv(x, weight, bias, step_dilation(step, num_blocks, cfg.dilation_cycle));
         if let Some(&weight) = recurs.get(step) {
-            let reverse = arch == ArchKind::HybridConvBiRgLruBit158 && step % 2 == 1;
-            y = g.recur(y, weight, reverse);
+            y = g.recur(y, weight, cfg.bidirectional && step % 2 == 1);
         }
         let y = g.norm(y, gamma);
         let y = g.matmul(y, expand, None, After::Silu);
         x = g.matmul(y, project, None, After::FilmResidual { film: films[step], base: x });
     }
-    let x = g.norm(x, out_gamma);
+    g.norm(x, out_gamma)
+}
+
+const FRAMES: Domain = 0;
+/// Only in graphs of models with an encoder.
+const TOKENS: Domain = 1;
+
+/// The graph of a student model, with its current weights.
+pub fn graph(model: &StudentAcousticModel, loss: &AcousticLossWeights) -> Graph {
+    let c = model.config.channels;
+    let mut flat = vec![0.0f32; model.param_count()];
+    model.copy_params_to(&mut flat);
+    let mut weights = Weights(&flat);
+    let mut g = Graph::new();
+
+    let tokens = weights.take(&mut g, CHIBI_VOCAB_SIZE, c, Quant::None);
+    let stress = weights.take(&mut g, CHIBI_STRESS_SIZE, c, Quant::None);
+    let voices = weights.take(&mut g, CHIBI_VOICES_DEFAULT, c, Quant::None);
+    let position = weights.take(&mut g, c, 3, Quant::None);
+    let position_bias = weights.take(&mut g, 1, c, Quant::None);
+
+    let place = g.input(FRAMES, 3);
+    let place = g.matmul(place, position, Some(position_bias), After::Nothing);
+    let text = [(tokens, 0), (stress, 1), (voices, 2)];
+    let x = match &model.encoder {
+        None => g.embed(FRAMES, &text, Some(place)),
+        Some(encoder) => {
+            let x = g.embed(TOKENS, &text, None);
+            let encoded = trunk(&mut g, &mut weights, &encoder.config, x);
+            let base = g.embed(FRAMES, &[(voices, 0)], Some(place));
+            g.gather(encoded, base)
+        }
+    };
+    let x = trunk(&mut g, &mut weights, &model.trunk.config, x);
+    let head = weights.take(&mut g, ACOUSTIC_DIM, c, Quant::None);
+    let head_bias = weights.take(&mut g, 1, ACOUSTIC_DIM, Quant::None);
+    assert!(weights.0.is_empty(), "the model has weights that the graph does not know");
     let pred = g.matmul(x, head, Some(head_bias), After::Nothing);
     g.loss(pred, acoustic_loss_source(loss));
     g
 }
 
-/// Packs utterances into a batch, one after another.
-pub fn batch(samples: &[&AcousticSample]) -> Batch {
+/// Packs utterances into a batch for the graph of a model like `cfg`, one after another.
+pub fn batch(cfg: &StudentConfig, samples: &[&AcousticSample]) -> Batch {
     let ids = |f: fn(&AcousticSample) -> &[usize]| -> Vec<u32> {
         samples.iter().flat_map(|s| f(s).iter().map(|&id| id as u32)).collect()
     };
-    let voices =
-        samples.iter().flat_map(|s| std::iter::repeat_n(s.voice_id as u32, s.num_frames)).collect();
+    let voices = |lengths: &[usize]| -> Vec<u32> {
+        let each = samples.iter().zip(lengths);
+        each.flat_map(|(s, &n)| std::iter::repeat_n(s.voice_id as u32, n)).collect()
+    };
+    let frames: Vec<_> = samples.iter().map(|s| s.num_frames).collect();
+    let mut owner = Vec::new();
+    let domains = if cfg.encoder.is_some() {
+        let tokens: Vec<_> = samples.iter().map(|s| s.tokens.len()).collect();
+        let mut before = 0;
+        for s in samples {
+            owner.extend(s.owners.iter().map(|&o| before + o));
+            before += s.tokens.len() as u32;
+        }
+        let text = vec![ids(|s| &s.tokens), ids(|s| &s.token_stress), voices(&tokens)];
+        vec![
+            Rows { ids: vec![voices(&frames)], lengths: frames },
+            Rows { ids: text, lengths: tokens },
+        ]
+    } else {
+        let text = vec![ids(|s| &s.token_ids), ids(|s| &s.stress_ids), voices(&frames)];
+        vec![Rows { ids: text, lengths: frames }]
+    };
     Batch {
-        domains: vec![Rows {
-            lengths: samples.iter().map(|s| s.num_frames).collect(),
-            ids: vec![ids(|s| &s.token_ids), ids(|s| &s.stress_ids), voices],
-        }],
+        domains,
         inputs: vec![samples.iter().flat_map(|s| s.pos_feats.iter().copied()).collect()],
-        owner: Vec::new(),
+        owner,
         target: samples.iter().flat_map(|s| s.target_f16.iter().copied()).collect(),
     }
 }
 
 /// Room for any batch of `size` utterances.
-pub fn capacity(samples: &[AcousticSample], size: usize) -> Capacity {
-    let mut lengths: Vec<usize> = samples.iter().map(|s| s.num_frames).collect();
-    lengths.sort_unstable_by(|a, b| b.cmp(a));
-    Capacity { rows: vec![lengths.iter().take(size).sum()], sequences: size }
+pub fn capacity(cfg: &StudentConfig, samples: &[AcousticSample], size: usize) -> Capacity {
+    let most = |length: fn(&AcousticSample) -> usize| {
+        let mut lengths: Vec<usize> = samples.iter().map(length).collect();
+        lengths.sort_unstable_by(|a, b| b.cmp(a));
+        lengths.iter().take(size).sum()
+    };
+    let mut rows = vec![most(|s| s.num_frames)];
+    if cfg.encoder.is_some() {
+        rows.push(most(|s| s.tokens.len()));
+    }
+    Capacity { rows, sequences: size }
 }
 
 /// Block sizes worth trying on a GPU that has not been measured.
@@ -201,14 +246,25 @@ pub fn time_steps(
     Ok(start.elapsed().as_secs_f64() * 1e3 / steps as f64)
 }
 
+/// What [`train`] shows of a run that is not over yet.
+pub struct Progress<'a> {
+    pub step: usize,
+    pub total: usize,
+    /// Running mean of the training loss.
+    pub loss: f32,
+    pub model: &'a mut StudentAcousticModel,
+}
+
 /// Trains like `karikari_train::ablation::run_ablation_experiment`: the same first weights, order of
-/// utterances, schedule and optimizer.
+/// utterances, schedule and optimizer. `watch` sees the weights every `every` steps, 0 being never.
 pub fn train(
     gpu: &Gpu,
     model_cfg: StudentConfig,
     samples: &[AcousticSample],
     cfg: TrainConfig,
     loss: &AcousticLossWeights,
+    every: usize,
+    mut watch: impl FnMut(Progress) -> Result<(), Error>,
 ) -> Result<StudentAcousticModel, Error> {
     if samples.is_empty() {
         return Err("no training data".into());
@@ -227,10 +283,10 @@ pub fn train(
     }
 
     let graph = graph(&model, loss);
-    let capacity = capacity(samples, size);
+    let capacity = capacity(&model_cfg, samples, size);
     let mut order: Vec<usize> = (0..samples.len()).collect();
     let probe: Vec<_> = order.iter().take(size).map(|&i| &samples[i]).collect();
-    let (tuning, ms) = tune(gpu, &graph, &capacity, &batch(&probe), |_, _| {})?;
+    let (tuning, ms) = tune(gpu, &graph, &capacity, &batch(&model_cfg, &probe), |_, _| {})?;
     println!("{} | {tuning:?} | {ms:.1} ms/step", gpu.name);
     let mut engine = Engine::new(gpu, &graph, &capacity, tuning, false)?;
     engine.adam.weight_decay = cfg.weight_decay;
@@ -248,9 +304,10 @@ pub fn train(
         }
         for chunk in order.chunks(size) {
             let chunk: Vec<_> = chunk.iter().map(|&i| &samples[i]).collect();
-            engine.step(&batch(&chunk), schedule.lr_at(step))?;
+            engine.step(&batch(&model_cfg, &chunk), schedule.lr_at(step))?;
             step += 1;
-            if step.is_multiple_of(500.min(STATS)) || step == total {
+            let show = every > 0 && step.is_multiple_of(every) && step < total;
+            if show || step.is_multiple_of(500.min(STATS)) || step == total {
                 let stats = engine.stats()?;
                 for (i, [loss, _]) in stats.iter().enumerate() {
                     let seen = step - stats.len() + i + 1;
@@ -262,8 +319,44 @@ pub fn train(
                 let seconds = start.elapsed().as_secs_f64();
                 println!("step {step}/{total} | loss={running:.4} | {seconds:.0}s");
             }
+            if show {
+                model.copy_params_from(&engine.params()?);
+                watch(Progress { step, total, loss: running, model: &mut model })?;
+            }
         }
     }
     model.copy_params_from(&engine.params()?);
     Ok(model)
+}
+
+/// The overall figures of `karikari_train::ablation::evaluate_model`, on several threads.
+pub fn evaluate(
+    model: &StudentAcousticModel,
+    samples: &[AcousticSample],
+    loss: &AcousticLossWeights,
+    threads: usize,
+) -> EvalMetrics {
+    let share = samples.len().div_ceil(threads.max(1)).max(1);
+    let parts: Vec<EvalMetrics> = std::thread::scope(|scope| {
+        let work = |part| scope.spawn(move || evaluate_model(&mut model.clone(), part, loss).0);
+        let running: Vec<_> = samples.chunks(share).map(work).collect();
+        running.into_iter().map(|t| t.join().expect("evaluation failed").overall).collect()
+    });
+    let utterances = parts.iter().map(|p| p.utterances).sum::<usize>();
+    let frames = parts.iter().map(|p| p.frames).sum::<usize>();
+    let mean = |value: fn(&EvalMetrics) -> f32| {
+        let sum: f64 = parts.iter().map(|p| p.frames as f64 * f64::from(value(p))).sum();
+        (sum / frames.max(1) as f64) as f32
+    };
+    let losses = parts.iter().map(|p| p.utterances as f64 * f64::from(p.weighted_loss));
+    EvalMetrics {
+        utterances,
+        frames,
+        weighted_loss: (losses.sum::<f64>() / utterances.max(1) as f64) as f32,
+        causal_lsd_db: mean(|p| p.causal_lsd_db),
+        noise_lsd_db: mean(|p| p.noise_lsd_db),
+        f0_rmse_cents: mean(|p| p.f0_rmse_cents * p.f0_rmse_cents).sqrt(),
+        harm_gain_mae: mean(|p| p.harm_gain_mae),
+        noise_gain_mae: mean(|p| p.noise_gain_mae),
+    }
 }

@@ -465,7 +465,7 @@ impl<'g> Engine<'g> {
         }
         let mut gather: Option<Gathered> = None;
         for op in &graph.ops {
-            if let Op::Gather { x, out } = op {
+            if let Op::Gather { x, out, .. } = op {
                 let (source, domain) = (graph.tensors[x.0].domain, graph.tensors[out.0].domain);
                 match &gather {
                     Some(g) => assert_eq!((g.source, g.domain), (source, domain)),
@@ -557,12 +557,12 @@ impl<'g> Engine<'g> {
                         &[&values[x.0], &params, &values[out.0], inverse],
                     );
                 }
-                Op::Gather { x, out } => {
+                Op::Gather { x, base, out } => {
                     let info = graph.tensors[out.0];
                     let index = &gather.as_ref().expect("made above").index;
                     b.push(
                         k::gather(info.domain, info.width.div_ceil(4)),
-                        &[&values[x.0], index, &values[out.0]],
+                        &[&values[x.0], index, &values[base.0], &values[out.0]],
                     );
                 }
             }
@@ -737,7 +737,7 @@ impl<'g> Engine<'g> {
                     );
                     b.release(gy);
                 }
-                Op::Gather { x, .. } => {
+                Op::Gather { x, base, .. } => {
                     let info = graph.tensors[x.0];
                     let owned = &gather.as_ref().expect("made above").owned;
                     let (gx, add) = towards!(*x);
@@ -745,7 +745,7 @@ impl<'g> Engine<'g> {
                         k::gather_back(info.domain, info.width.div_ceil(4), add),
                         &[&gy, owned, &gx],
                     );
-                    b.release(gy);
+                    pass_on!(*base, gy);
                 }
             }
         }
@@ -1083,10 +1083,9 @@ fn reads(op: &Op, t: Tensor) -> bool {
     match op {
         Op::Embed { add, .. } => *add == Some(t),
         Op::MatMul { x, after: After::FilmResidual { base, .. }, .. } => *x == t || *base == t,
-        Op::MatMul { x, .. }
-        | Op::Conv { x, .. }
-        | Op::Recur { x, .. }
-        | Op::Norm { x, .. }
-        | Op::Gather { x, .. } => *x == t,
+        Op::MatMul { x, .. } | Op::Conv { x, .. } | Op::Recur { x, .. } | Op::Norm { x, .. } => {
+            *x == t
+        }
+        Op::Gather { x, base, .. } => *x == t || *base == t,
     }
 }

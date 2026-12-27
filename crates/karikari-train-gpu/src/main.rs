@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use karikari_core::{ACOUSTIC_DIM, QuantKind};
 use karikari_train::ablation::{
-    AcousticSample, ArchKind, StudentAcousticModel, StudentConfig, TrainConfig, evaluate_model,
+    AcousticSample, ArchKind, EncoderConfig, EvalMetrics, StudentAcousticModel, StudentConfig,
+    TrainConfig,
 };
 use karikari_train::duration::{DurationSample, DurationTrainConfig, train_duration_model};
 use karikari_train::export::export_kkts_bundle;
@@ -22,11 +23,16 @@ use karikari_train_gpu::student;
 const HELP: &str = "\
 karikari-train-gpu bench [--batches 16,64] [--steps 10] [--warmup 3] [--threads N] [--dump DIR]
     Time a training step of the CPU engine and of this one on the same made-up batches. --dump also
-    writes them for bench/torch_step.py. bench/run.sh does all three.
+    writes them for bench/torch_step.py, which knows only the default shape. bench/run.sh does all three.
 karikari-train-gpu train --cache train.kktc --eval-cache validation.kktc --out model.kkts
-    [--epochs 5] [--dur-epochs 1] [--batch 16] [--lr 4e-3] [--channels 128] [--hidden 512] [--loops 6]
-    [--blocks 1] [--arch bi|causal]
-    Like `karikari train-kkts`, with the acoustic model on the GPU.";
+    [--out-i8 i8.kkts] [--dict ja.kkgd] [--epochs 10] [--dur-epochs 10] [--batch 16] [--lr 4e-3]
+    [--eval-every 2000] [--threads N]
+    Like `karikari train-kkts`, with the acoustic model on the GPU. Every --eval-every steps, and at the
+    end, it evaluates the weights. Those on the way are saved as model.step2000.kkts and so on; 0 turns
+    that off. An interrupted run cannot be resumed.
+Both take the shape of the model: [--arch bi|causal] [--channels 128] [--hidden 512] [--loops 6]
+    [--blocks 1] [--dilation-cycle 1] [--encoder-hidden 0] [--encoder-loops 4] [--encoder-blocks 2]
+    and the --seed (42) of its first weights and of the order of the utterances.";
 
 struct Flags(Vec<String>);
 
@@ -60,7 +66,16 @@ fn student_config(flags: &Flags) -> Result<StudentConfig, Error> {
         kernel_size: 7,
         num_loops: flags.or("--loops", 6)?,
         num_blocks: flags.or("--blocks", 1)?,
-        seed: 42,
+        dilation_cycle: flags.or("--dilation-cycle", 1)?,
+        encoder: match flags.or("--encoder-hidden", 0)? {
+            0 => None,
+            hidden_dim => Some(EncoderConfig {
+                hidden_dim,
+                num_loops: flags.or("--encoder-loops", 4)?,
+                num_blocks: flags.or("--encoder-blocks", 2)?,
+            }),
+        },
+        seed: flags.or("--seed", 42)?,
     })
 }
 
@@ -75,11 +90,15 @@ fn made_up(count: usize) -> Vec<AcousticSample> {
         .map(|id| {
             let frames = 150 + (next() * 600.0) as usize;
             let (mut token_ids, mut stress_ids, mut pos_feats) = (vec![], vec![], vec![]);
+            let (mut tokens, mut token_stress, mut owners) = (vec![], vec![], vec![]);
             while token_ids.len() < frames {
                 let duration = (3 + (next() * 12.0) as usize).min(frames - token_ids.len());
                 let token = (next() * CHIBI_VOCAB_SIZE as f32) as usize % CHIBI_VOCAB_SIZE;
                 let stress = (next() * CHIBI_STRESS_SIZE as f32) as usize % CHIBI_STRESS_SIZE;
+                tokens.push(token);
+                token_stress.push(stress);
                 for i in 0..duration {
+                    owners.push(tokens.len() as u32 - 1);
                     let along = (i as f32 + 0.5) / duration as f32;
                     token_ids.push(token);
                     stress_ids.push(stress);
@@ -93,6 +112,9 @@ fn made_up(count: usize) -> Vec<AcousticSample> {
                 num_frames: frames,
                 token_ids,
                 stress_ids,
+                tokens,
+                token_stress,
+                owners,
                 pos_feats,
                 target_f16: (0..frames * ACOUSTIC_DIM)
                     .map(|_| f32_to_f16(next() * 0.4 - 0.2))
@@ -159,9 +181,6 @@ fn dump(
     batches: &[Vec<AcousticSample>],
     [lr, warmup, steps]: [f64; 3],
 ) -> Result<(), Error> {
-    if cfg.arch != ArchKind::HybridConvBiRgLruBit158 || cfg.num_blocks != 1 {
-        return Err("--dump knows only the bi architecture with shared weights".into());
-    }
     std::fs::create_dir_all(dir)?;
     let model = StudentAcousticModel::new(cfg);
     let mut params = vec![0.0f32; model.param_count()];
@@ -212,7 +231,10 @@ fn bench(flags: &Flags) -> Result<(), Error> {
     let threads = flags.or("--threads", default_num_threads())?;
     let lr = 1e-3f32;
     let batches: Vec<_> = sizes.iter().map(|&n| made_up(n)).collect();
-    if let Some(dir) = flags.get("--dump") {
+    let simple = cfg.arch == ArchKind::HybridConvBiRgLruBit158
+        && (cfg.num_blocks, cfg.dilation_cycle) == (1, 1)
+        && cfg.encoder.is_none();
+    if let Some(dir) = flags.get("--dump").filter(|_| simple) {
         dump(Path::new(dir), cfg, &batches, [1e-3, warmup as f64, steps as f64])?;
     }
 
@@ -220,10 +242,16 @@ fn bench(flags: &Flags) -> Result<(), Error> {
     let model = StudentAcousticModel::new(cfg);
     let graph = student::graph(&model, &AcousticLossWeights::default());
     println!(
-        "C{} H{} L{}, {} weights, {warmup} + {steps} steps",
+        "C{} H{} L{} x{}, dilation cycle {}, encoder {}, {} weights, {warmup} + {steps} steps",
         cfg.channels,
         cfg.hidden_dim,
         cfg.num_loops,
+        cfg.num_blocks,
+        cfg.dilation_cycle,
+        cfg.encoder.map_or("none".into(), |e| format!(
+            "H{} L{} x{}",
+            e.hidden_dim, e.num_loops, e.num_blocks
+        )),
         model.param_count()
     );
     if gpu.software {
@@ -240,8 +268,8 @@ fn bench(flags: &Flags) -> Result<(), Error> {
         let (ms, loss) = cpu_steps(cfg, samples, threads, lr, warmup, steps);
         line(&format!("karikari-train ({threads} threads)"), size, frames, ms, loss);
 
-        let batch = student::batch(&samples.iter().collect::<Vec<_>>());
-        let capacity = student::capacity(samples, size);
+        let batch = student::batch(&cfg, &samples.iter().collect::<Vec<_>>());
+        let capacity = student::capacity(&cfg, samples, size);
         notes += &format!("\nbatch {size}, ms/step by block size:");
         let (tuning, _) = student::tune(&gpu, &graph, &capacity, &batch, |t, ms| {
             notes += &format!("  {}x{} {ms:.1}", t.rows, t.cols);
@@ -279,7 +307,6 @@ fn bench(flags: &Flags) -> Result<(), Error> {
 }
 
 fn train(flags: &Flags) -> Result<(), Error> {
-    let out = flags.required("--out")?;
     let load = |path: &str| -> Result<(Vec<AcousticSample>, Vec<DurationSample>), Error> {
         let (mut acoustic, mut duration) = (Vec::new(), Vec::new());
         for_each_cached(Path::new(path), |rec| {
@@ -290,38 +317,78 @@ fn train(flags: &Flags) -> Result<(), Error> {
         .map_err(|err| format!("cannot read {path}: {err}"))?;
         Ok((acoustic, duration))
     };
+    let out = Path::new(flags.required("--out")?);
+    let dict = match flags.get("--dict") {
+        Some(path) => Some(std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?),
+        None => None,
+    };
+    let start = Instant::now();
     let (train_ac, train_dur) = load(flags.required("--cache")?)?;
     let (eval_ac, eval_dur) = load(flags.required("--eval-cache")?)?;
+    println!(
+        "{} + {} utterances | read in {:.1}s",
+        train_ac.len(),
+        eval_ac.len(),
+        start.elapsed().as_secs_f64()
+    );
+    let threads = flags.or("--threads", default_num_threads())?;
     let lr = flags.or("--lr", 4e-3)?;
     let cfg = TrainConfig {
-        epochs: flags.or("--epochs", 5)?,
+        epochs: flags.or("--epochs", 10)?,
         batch_size: flags.or("--batch", 16)?,
         lr_max: lr,
         lr_min: 0.01 * lr,
         ..TrainConfig::default()
     };
-    let loss = AcousticLossWeights::default();
+    // First of all, so that a machine without a GPU says so at once.
     let gpu = Gpu::new()?;
-    let start = Instant::now();
-    let mut acoustic = student::train(&gpu, student_config(flags)?, &train_ac, cfg, &loss)?;
-    let seconds = start.elapsed().as_secs_f64();
-    let e = evaluate_model(&mut acoustic, &eval_ac, &loss).0.overall;
-    println!(
-        "acoustic | eval_loss={:.4} | causal_lsd={:.2} dB | noise_lsd={:.2} dB | f0_rmse={:.1} cents | {seconds:.1}s",
-        e.weighted_loss, e.causal_lsd_db, e.noise_lsd_db, e.f0_rmse_cents
-    );
+    let model_cfg = student_config(flags)?;
     let (duration, metrics) = train_duration_model(
         DurationTrainConfig::default(),
         &train_dur,
         &eval_dur,
-        flags.or("--dur-epochs", 1)?,
+        flags.or("--dur-epochs", 10)?,
         cfg.batch_size,
-        default_num_threads(),
+        threads,
     );
     println!("duration | eval_loss={:.4} | {:.1}s", metrics.eval_loss, metrics.train_secs);
-    let bytes = export_kkts_bundle(&acoustic, &duration, QuantKind::F16, None, None)?;
-    std::fs::write(out, &bytes)?;
-    println!("wrote {out}, {} bytes", bytes.len());
+
+    let save = |model: &StudentAcousticModel, path: &Path, head: QuantKind| -> Result<(), Error> {
+        let about = format!("karikari-tts-v2;arch={};voices=yamato,mio", model_cfg.arch.name());
+        let bytes =
+            export_kkts_bundle(model, &duration, head, dict.clone(), Some(about.into_bytes()))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, &bytes)?;
+        println!("wrote {}, {} bytes", path.display(), bytes.len());
+        Ok(())
+    };
+    let loss = AcousticLossWeights::default();
+    let evaluate = |model: &StudentAcousticModel, step: &str| {
+        let start = Instant::now();
+        let e: EvalMetrics = student::evaluate(model, &eval_ac, &loss, threads);
+        println!(
+            "{step} | eval_loss={:.4} | causal_lsd={:.2} dB | noise_lsd={:.2} dB | f0_rmse={:.1} cents | evaluated in {:.1}s",
+            e.weighted_loss,
+            e.causal_lsd_db,
+            e.noise_lsd_db,
+            e.f0_rmse_cents,
+            start.elapsed().as_secs_f64()
+        );
+    };
+    let start = Instant::now();
+    let every = flags.or("--eval-every", 2000)?;
+    let acoustic = student::train(&gpu, model_cfg, &train_ac, cfg, &loss, every, |p| {
+        evaluate(p.model, &format!("step {}", p.step));
+        save(p.model, &out.with_extension(format!("step{}.kkts", p.step)), QuantKind::F16)
+    })?;
+    println!("acoustic | {:.1}s", start.elapsed().as_secs_f64());
+    evaluate(&acoustic, "final");
+    save(&acoustic, out, QuantKind::F16)?;
+    if let Some(path) = flags.get("--out-i8") {
+        save(&acoustic, Path::new(path), QuantKind::I8)?;
+    }
     Ok(())
 }
 

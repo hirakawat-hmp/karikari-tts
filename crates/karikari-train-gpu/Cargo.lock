@@ -284,6 +284,7 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "karikari-core",
+ "karikari-engine",
  "karikari-train",
  "pollster",
  "wgpu",

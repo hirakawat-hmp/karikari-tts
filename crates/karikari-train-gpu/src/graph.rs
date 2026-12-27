@@ -62,7 +62,7 @@ pub(crate) enum Op {
     Conv { x: Tensor, weight: Param, bias: Param, dilation: usize, out: Tensor },
     Recur { x: Tensor, weight: Param, reverse: bool, out: Tensor },
     Norm { x: Tensor, gamma: Param, out: Tensor },
-    Gather { x: Tensor, out: Tensor },
+    Gather { x: Tensor, base: Tensor, out: Tensor },
 }
 
 /// The loss of one row, as WGSL.
@@ -182,11 +182,13 @@ impl Graph {
         out
     }
 
-    /// Repeats each row of `x` for the rows of `domain` that belong to it (tokens to frames). Which ones
-    /// comes with the batch and must be in order, without gaps.
-    pub fn gather(&mut self, x: Tensor, domain: Domain) -> Tensor {
-        let out = self.tensor(domain, self.tensors[x.0].width);
-        self.ops.push(Op::Gather { x, out });
+    /// `base` plus, for each of its rows, the row of `x` that it belongs to (tokens to frames). Which one
+    /// that is comes with the batch, in order. A row of `x` may have none.
+    pub fn gather(&mut self, x: Tensor, base: Tensor) -> Tensor {
+        let info = self.tensors[base.0];
+        assert_eq!(info.width, self.tensors[x.0].width);
+        let out = self.tensor(info.domain, info.width);
+        self.ops.push(Op::Gather { x, base, out });
         out
     }
 

@@ -735,17 +735,18 @@ pub fn embed_grad(
     )
 }
 
-/// `x, index, out`: row `index[f]` of `x` for each row `f` of `domain`.
+/// `x, index, base, out`: `base` plus row `index[f]` of `x` for each row `f` of `domain`.
 pub fn gather(domain: usize, w4: usize) -> Kernel {
     kernel(
         "gather",
-        &[read("x"), read_as("index", "u32"), write("out")],
+        &[read("x"), read_as("index", "u32"), read("base"), write("out")],
         [8, 8, 1],
         [groups(w4, 8), Count::Rows(domain, 8), Count::Fixed(1)],
         "",
         &fill(
             "if (id.x >= $w4 || id.y >= head.rows[$domain]) { return; }
-             out[id.y * $w4 + id.x] = x[index[id.y] * $w4 + id.x];",
+             let at = id.y * $w4 + id.x;
+             out[at] = base[at] + x[index[id.y] * $w4 + id.x];",
             &[("w4", w4), ("domain", domain)],
         ),
     )
