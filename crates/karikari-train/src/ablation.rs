@@ -18,9 +18,10 @@ use crate::loss::{
     NOISE_GAINS_END, acoustic_loss,
 };
 use crate::optim::AdamW;
-use crate::parallel::{accumulate_sample_gradients, balance, default_num_threads};
+use crate::parallel::{Workers, default_num_threads};
 use crate::safetensors::{TeacherCacheRecord, f16_to_f32, f32_to_f16};
 use crate::schedule::{CosineLr, clip_grad_norm};
+use crate::simd;
 use crate::teacher::{
     CHIBI_QUESTION, CHIBI_STRESS_SIZE, CHIBI_VOCAB_SIZE, CHIBI_VOICES_DEFAULT, UtteranceCategory,
 };
@@ -170,7 +171,9 @@ impl AcousticSample {
     }
 
     pub fn target(&self) -> Vec<f32> {
-        self.target_f16.iter().map(|&v| f16_to_f32(v)).collect()
+        let mut out = vec![0.0f32; self.target_f16.len()];
+        simd::halves(&self.target_f16, &mut out);
+        out
     }
 
     /// Infers utterance category from record metadata when loading standalone `.kktc` files.
@@ -348,7 +351,7 @@ impl StudentAcousticModel {
         let mut rest = dst;
         for g in self.grads() {
             let part = rest.split_off_mut(..g.len()).expect("dst is shorter than the weights");
-            part.iter_mut().zip(g).for_each(|(d, s)| *d += s);
+            simd::add(part, g);
         }
         assert!(rest.is_empty(), "dst is longer than the weights");
     }
@@ -744,6 +747,7 @@ pub fn run_ablation_experiment(
         println!("{label} | resumed at step {resume_at}/{total_steps}");
     }
 
+    let mut workers = Workers::new(train_cfg.num_threads, num_params, || model.clone());
     let t_start = Instant::now();
     for _epoch in 0..train_cfg.epochs {
         // Deterministic Fisher-Yates shuffle per epoch
@@ -763,19 +767,10 @@ pub fn run_ablation_experiment(
             for &idx in chunk {
                 batch.push(&train_samples[idx]);
             }
-            let batch = balance(batch, train_cfg.num_threads, |s| s.num_frames);
-
-            let params_ref = &params;
-            let mut res = accumulate_sample_gradients(
+            let (loss, grads) = workers.mean_gradients(
                 &batch,
-                num_params,
-                train_cfg.num_threads,
-                true,
-                || {
-                    let mut m = StudentAcousticModel::new(model_cfg);
-                    m.copy_params_from(params_ref);
-                    m
-                },
+                |s| s.num_frames,
+                |worker_model| worker_model.copy_params_from(&params),
                 |worker_model, sample, local_grads| {
                     worker_model.zero_grad();
                     let mut pred = vec![0.0f32; sample.num_frames * ACOUSTIC_DIM];
@@ -788,11 +783,11 @@ pub fn run_ablation_experiment(
                 },
             );
 
-            clip_grad_norm(&mut [&mut res.grads[..]], train_cfg.grad_clip);
+            clip_grad_norm(&mut [&mut *grads], train_cfg.grad_clip);
             opt.lr = sched.lr_at(step_idx);
-            opt.step(&mut params, &res.grads);
+            opt.step(&mut params, grads);
             step_idx += 1;
-            running += (res.loss - running) / step_idx.min(500) as f32;
+            running += (loss - running) / step_idx.min(500) as f32;
             if step_idx.is_multiple_of(500) {
                 println!(
                     "{label} | step {step_idx}/{total_steps} | loss={running:.4} | {:.0}s",

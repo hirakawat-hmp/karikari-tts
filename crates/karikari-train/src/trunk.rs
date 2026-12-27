@@ -3,10 +3,12 @@
 use karikari_core::quant::{i4_byte_len, ternary5_byte_len};
 use karikari_engine::acoustic::step_dilation;
 
-use crate::conv::{DepthwiseConv1d, Film, Silu};
+use crate::conv::{DepthwiseConv1d, Film};
+use crate::ffn::FeedForward;
 use crate::layers::{BitLinear, Int4Linear, RmsNorm};
 use crate::rglru::RgLru;
 use crate::safetensors::f32_to_f16;
+use crate::simd;
 
 /// Packed `(bytes, scale)` for one 1.58-bit `Ternary5` matrix.
 pub(crate) type Ternary5Export = (Vec<u8>, f32);
@@ -73,17 +75,18 @@ impl PointwiseLayer {
         }
     }
 
-    fn forward(&mut self, x: &[f32], batch: usize, out: &mut [f32]) {
+    fn grad_weight_mut(&mut self) -> &mut [f32] {
         match self {
-            Self::I4(l) => l.forward(x, batch, out),
-            Self::Bit158(l) => l.forward(x, batch, out),
+            Self::I4(l) => &mut l.grad_weight,
+            Self::Bit158(l) => &mut l.grad_weight,
         }
     }
 
-    fn backward(&mut self, x: &[f32], grad_out: &[f32], batch: usize, grad_x: &mut [f32]) {
+    /// The weights of a forward pass, and the scale of 1.58-bit ones.
+    fn quantized(&mut self) -> (&[f32], f32) {
         match self {
-            Self::I4(l) => l.backward(x, grad_out, batch, grad_x),
-            Self::Bit158(l) => l.backward(x, grad_out, batch, grad_x),
+            Self::I4(l) => (l.quantized(), 1.0),
+            Self::Bit158(l) => l.quantized(),
         }
     }
 
@@ -112,6 +115,7 @@ pub struct Block {
     pub norm: RmsNorm,
     pub(crate) pw_expand: PointwiseLayer,
     pub(crate) pw_project: PointwiseLayer,
+    ffn: FeedForward,
 }
 
 /// The shape of a [`Trunk`].
@@ -134,6 +138,12 @@ pub struct TrunkConfig {
     pub seed: u64,
 }
 
+impl TrunkConfig {
+    fn is_reversed(&self, step: usize) -> bool {
+        self.bidirectional && step % 2 == 1
+    }
+}
+
 /// `num_loops` steps through `num_blocks` sets of weights, followed by a norm.
 #[derive(Debug, Clone)]
 pub struct Trunk {
@@ -145,6 +155,21 @@ pub struct Trunk {
     // Forward caches for exact reverse-mode differentiation.
     steps: Vec<StepCache>,
     cached_out: Vec<f32>,
+    /// Whether the FFNs have the current weights.
+    prepared: bool,
+    scratch: Scratch,
+}
+
+/// Buffers that a pass works in, kept for the next one.
+#[derive(Debug, Clone, Default)]
+struct Scratch {
+    film: Vec<f32>,
+    projected: Vec<f32>,
+    norm: Vec<f32>,
+    mix: Vec<f32>,
+    dw: Vec<f32>,
+    input: Vec<f32>,
+    reversed: [Vec<f32>; 3],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -153,8 +178,6 @@ struct StepCache {
     dw: Vec<f32>,
     mix: Vec<f32>,
     norm: Vec<f32>,
-    expanded: Vec<f32>,
-    activated: Vec<f32>,
     projected: Vec<f32>,
 }
 
@@ -172,6 +195,7 @@ impl Trunk {
                     norm: RmsNorm::new(c, 1e-5),
                     pw_expand: PointwiseLayer::new(config.i4, c, h, s.wrapping_add(6)),
                     pw_project: PointwiseLayer::new(config.i4, h, c, s.wrapping_add(7)),
+                    ffn: FeedForward::new(c, h, !config.i4),
                 }
             })
             .collect();
@@ -184,6 +208,8 @@ impl Trunk {
             out_norm: RmsNorm::new(c, 1e-5),
             steps: vec![StepCache::default(); l],
             cached_out: Vec::new(),
+            prepared: false,
+            scratch: Scratch::default(),
         }
     }
 
@@ -219,6 +245,7 @@ impl Trunk {
 
     #[optimize(size)]
     pub fn weights_mut(&mut self) -> Vec<&mut [f32]> {
+        self.prepared = false;
         let mut out: Vec<&mut [f32]> = Vec::new();
         for b in &mut self.blocks {
             out.extend([&mut b.dw_conv.weight[..], &mut b.dw_conv.bias, &mut b.norm.gamma]);
@@ -282,22 +309,23 @@ impl Trunk {
             .collect()
     }
 
-    fn is_reversed(&self, step: usize) -> bool {
-        self.config.bidirectional && step % 2 == 1
-    }
-
     /// Runs the steps over `cur` (`[T, C]`) and leaves the normalized result in `out`.
     #[optimize(speed)]
     pub fn forward(&mut self, mut cur: Vec<f32>, t_len: usize, out: &mut Vec<f32>) {
-        let TrunkConfig { channels: c, hidden_dim: h, num_blocks, dilation_cycle, .. } =
-            self.config;
-        let (len_c, len_h) = (t_len * c, t_len * h);
+        let TrunkConfig { channels: c, num_blocks, dilation_cycle, .. } = self.config;
+        let len_c = t_len * c;
         assert_eq!(cur.len(), len_c);
-        let mut film_out = vec![0.0f32; len_c];
-        let (mut rev_in, mut rev_out) = (Vec::new(), Vec::new());
+        let Scratch { film: film_out, reversed: [rev_in, rev_out, _], .. } = &mut self.scratch;
+        film_out.resize(len_c, 0.0);
+        if !self.prepared {
+            for b in &mut self.blocks {
+                b.ffn.set_weights(b.pw_expand.quantized(), b.pw_project.quantized());
+            }
+            self.prepared = true;
+        }
 
         for step in 0..self.config.num_loops {
-            let reversed = self.is_reversed(step);
+            let reversed = self.config.is_reversed(step);
             let dilation = step_dilation(step, num_blocks, dilation_cycle);
             let block = &mut self.blocks[step % num_blocks];
             let s = &mut self.steps[step];
@@ -310,33 +338,25 @@ impl Trunk {
             s.mix.resize(len_c, 0.0);
             if let Some(rglru) = self.rglrus.get_mut(step) {
                 if reversed {
-                    reverse_seq(&s.dw, t_len, c, &mut rev_in);
+                    reverse_seq(&s.dw, t_len, c, rev_in);
                     rev_out.resize(len_c, 0.0);
-                    rglru.forward(&rev_in, t_len, &mut rev_out);
-                    reverse_seq(&rev_out, t_len, c, &mut s.mix);
+                    rglru.forward(rev_in, t_len, rev_out);
+                    reverse_seq(rev_out, t_len, c, &mut s.mix);
                 } else {
                     rglru.forward(&s.dw, t_len, &mut s.mix);
                 }
-                for (m, d) in s.mix.iter_mut().zip(&s.dw) {
-                    *m += d;
-                }
+                simd::add(&mut s.mix, &s.dw);
             } else {
                 s.mix.copy_from_slice(&s.dw);
             }
 
             s.norm.resize(len_c, 0.0);
             block.norm.forward(&s.mix, t_len, &mut s.norm);
-            s.expanded.resize(len_h, 0.0);
-            block.pw_expand.forward(&s.norm, t_len, &mut s.expanded);
-            s.activated.resize(len_h, 0.0);
-            Silu::forward(&s.expanded, &mut s.activated);
             s.projected.resize(len_c, 0.0);
-            block.pw_project.forward(&s.activated, t_len, &mut s.projected);
+            block.ffn.forward(&s.norm, &mut s.projected);
 
-            self.films[step].forward(&s.projected, t_len, &mut film_out);
-            for (v, f) in cur.iter_mut().zip(&film_out) {
-                *v += f;
-            }
+            self.films[step].forward(&s.projected, t_len, film_out);
+            simd::add(&mut cur, film_out);
         }
 
         self.cached_out = cur;
@@ -347,54 +367,55 @@ impl Trunk {
     /// Adds to the gradients of the weights, and returns the gradient of the input of [`Self::forward`].
     #[optimize(speed)]
     pub fn backward(&mut self, grad_out: &[f32], t_len: usize) -> Vec<f32> {
-        let TrunkConfig { channels: c, hidden_dim: h, num_blocks, dilation_cycle, .. } =
-            self.config;
-        let (len_c, len_h) = (t_len * c, t_len * h);
+        let TrunkConfig { channels: c, num_blocks, dilation_cycle, .. } = self.config;
+        let len_c = t_len * c;
         assert_eq!(self.cached_out.len(), len_c, "backward needs the matching forward");
 
         let mut grad_h = vec![0.0f32; len_c];
         self.out_norm.backward(&self.cached_out, grad_out, t_len, &mut grad_h);
 
-        let [mut grad_proj, mut grad_norm, mut grad_mix, mut grad_dw, mut grad_in] =
-            [const { Vec::new() }; 5].map(|mut v: Vec<f32>| {
-                v.resize(len_c, 0.0);
-                v
-            });
-        let (mut grad_act, mut grad_exp) = (vec![0.0f32; len_h], vec![0.0f32; len_h]);
-        let [mut rev_in, mut rev_go, mut rev_gx] = [const { Vec::new() }; 3];
+        let Scratch {
+            projected: grad_proj,
+            norm: grad_norm,
+            mix: grad_mix,
+            dw: grad_dw,
+            input: grad_in,
+            reversed: [rev_in, rev_go, rev_gx],
+            ..
+        } = &mut self.scratch;
+        for buffer in [&mut *grad_proj, grad_norm, grad_mix, grad_dw, grad_in] {
+            buffer.resize(len_c, 0.0);
+        }
 
         for step in (0..self.config.num_loops).rev() {
-            let reversed = self.is_reversed(step);
+            let reversed = self.config.is_reversed(step);
             let dilation = step_dilation(step, num_blocks, dilation_cycle);
             let block = &mut self.blocks[step % num_blocks];
             let s = &self.steps[step];
-            self.films[step].backward(&s.projected, &grad_h, t_len, &mut grad_proj);
-            block.pw_project.backward(&s.activated, &grad_proj, t_len, &mut grad_act);
-            Silu::backward(&s.expanded, &grad_act, &mut grad_exp);
-            block.pw_expand.backward(&s.norm, &grad_exp, t_len, &mut grad_norm);
-            block.norm.backward(&s.mix, &grad_norm, t_len, &mut grad_mix);
+            self.films[step].backward(&s.projected, &grad_h, t_len, grad_proj);
+            block.ffn.backward(&s.norm, grad_proj, grad_norm);
+            block.norm.backward(&s.mix, grad_norm, t_len, grad_mix);
 
             if let Some(rglru) = self.rglrus.get_mut(step) {
                 if reversed {
-                    reverse_seq(&s.dw, t_len, c, &mut rev_in);
-                    reverse_seq(&grad_mix, t_len, c, &mut rev_go);
+                    reverse_seq(&s.dw, t_len, c, rev_in);
+                    reverse_seq(grad_mix, t_len, c, rev_go);
                     rev_gx.resize(len_c, 0.0);
-                    rglru.backward(&rev_in, &rev_go, t_len, &mut rev_gx);
-                    reverse_seq(&rev_gx, t_len, c, &mut grad_dw);
+                    rglru.backward(rev_in, rev_go, t_len, rev_gx);
+                    reverse_seq(rev_gx, t_len, c, grad_dw);
                 } else {
-                    rglru.backward(&s.dw, &grad_mix, t_len, &mut grad_dw);
+                    rglru.backward(&s.dw, grad_mix, t_len, grad_dw);
                 }
-                for (d, m) in grad_dw.iter_mut().zip(&grad_mix) {
-                    *d += m;
-                }
+                simd::add(grad_dw, grad_mix);
             } else {
-                grad_dw.copy_from_slice(&grad_mix);
+                grad_dw.copy_from_slice(grad_mix);
             }
 
-            block.dw_conv.backward_dilated(&s.input, &grad_dw, t_len, dilation, &mut grad_in);
-            for (g, b) in grad_h.iter_mut().zip(&grad_in) {
-                *g += b;
-            }
+            block.dw_conv.backward_dilated(&s.input, grad_dw, t_len, dilation, grad_in);
+            simd::add(&mut grad_h, grad_in);
+        }
+        for b in &mut self.blocks {
+            b.ffn.add_grads(b.pw_expand.grad_weight_mut(), b.pw_project.grad_weight_mut());
         }
         grad_h
     }

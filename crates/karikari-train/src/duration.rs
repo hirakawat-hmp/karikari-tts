@@ -14,7 +14,7 @@ use karikari_engine::duration::ARCH_DURATION_RGLRU_BIT158;
 use crate::conv::{DepthwiseConv1d, Film, Silu};
 use crate::layers::{BitLinear, Embedding, Linear, RmsNorm};
 use crate::optim::AdamW;
-use crate::parallel::{accumulate_sample_gradients, balance, default_num_threads};
+use crate::parallel::{Workers, default_num_threads};
 use crate::rglru::RgLru;
 use crate::safetensors::TeacherCacheRecord;
 use crate::schedule::{CosineLr, clip_grad_norm};
@@ -627,6 +627,7 @@ pub fn train_duration_model(
     let mut indices: Vec<usize> = (0..train_samples.len()).collect();
     let mut rng_state = config.seed.wrapping_add(0xD00D_F00D_1234_5678);
     let mut step = 0usize;
+    let mut workers = Workers::new(threads, n_params, || model.clone());
 
     for _epoch in 0..epochs {
         for i in (1..indices.len()).rev() {
@@ -639,17 +640,10 @@ pub fn train_duration_model(
         for chunk in indices.chunks(batch_size.max(1)) {
             let batch_refs: Vec<&DurationSample> =
                 chunk.iter().map(|&idx| &train_samples[idx]).collect();
-            let batch_refs = balance(batch_refs, threads, |s| s.token_ids.len());
-            let mut res = accumulate_sample_gradients(
+            let (_, grads) = workers.mean_gradients(
                 &batch_refs,
-                n_params,
-                threads,
-                true,
-                || {
-                    let mut m = StudentDurationModel::new(config);
-                    m.copy_params_from(&flat_params);
-                    m
-                },
+                |s| s.token_ids.len(),
+                |worker| worker.copy_params_from(&flat_params),
                 |worker, sample, grad_acc| {
                     worker.zero_grad();
                     let n = sample.token_ids.len();
@@ -668,9 +662,9 @@ pub fn train_duration_model(
                 },
             );
 
-            clip_grad_norm(&mut [&mut res.grads[..]], 1.0);
+            clip_grad_norm(&mut [&mut *grads], 1.0);
             opt.lr = sched.lr_at(step);
-            opt.step(&mut flat_params, &res.grads);
+            opt.step(&mut flat_params, grads);
             step += 1;
         }
     }
