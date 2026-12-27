@@ -5,6 +5,7 @@ extern crate alloc;
 pub mod container;
 pub mod g2p;
 pub mod quant;
+pub mod rangecoder;
 
 /// Output audio sampling rate in Hz (matches chibi-tts / Source-Filter vocoder).
 pub const SAMPLE_RATE: u32 = 24_000;

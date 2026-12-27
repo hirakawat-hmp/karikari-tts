@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Read;
 
 use karikari_core::ACOUSTIC_DIM;
 
@@ -709,7 +710,7 @@ impl<'a> JsonParser<'a> {
 // --- Minimal binary teacher feature cache format ---
 
 const TEACHER_CACHE_MAGIC: &[u8; 4] = b"KKTC";
-const TEACHER_CACHE_VERSION: u16 = 1;
+const TEACHER_CACHE_VERSION: u16 = 2;
 const TEACHER_CACHE_HEADER_LEN: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -749,12 +750,12 @@ impl std::error::Error for TeacherCacheError {}
 ///
 /// Binary layout (little-endian):
 /// - `0..4`   : magic `b"KKTC"`
-/// - `4..6`   : version `u16` (`1`)
+/// - `4..6`   : version `u16` (`2`)
 /// - `6..8`   : `voice_id: u16`
 /// - `8..12`  : `num_tokens: u32`
 /// - `12..16` : `num_frames: u32`
 /// - payload  : `token_ids` (`[u16; num_tokens]`), `stress` (`[i8; num_tokens]`),
-///   `durations` (`[u16; num_tokens]`), `frames_135` (`[f32; num_frames * 135]`)
+///   `durations` (`[u16; num_tokens]`), `frames_135` (`[f16; num_frames * 135]`)
 #[derive(Debug, Clone, PartialEq)]
 pub struct TeacherCacheRecord {
     pub voice_id: u16,
@@ -785,7 +786,7 @@ impl TeacherCacheRecord {
         }
         let num_frames = self.frames_135.len() / ACOUSTIC_DIM;
 
-        let payload_bytes = num_tokens * (2 + 1 + 2) + self.frames_135.len() * 4;
+        let payload_bytes = num_tokens * (2 + 1 + 2) + self.frames_135.len() * 2;
         out.reserve(TEACHER_CACHE_HEADER_LEN + payload_bytes);
 
         out.extend_from_slice(TEACHER_CACHE_MAGIC);
@@ -804,7 +805,7 @@ impl TeacherCacheRecord {
             out.extend_from_slice(&d.to_le_bytes());
         }
         for &v in &self.frames_135 {
-            out.extend_from_slice(&v.to_le_bytes());
+            out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
         }
         Ok(())
     }
@@ -837,7 +838,7 @@ impl TeacherCacheRecord {
         let frames_floats =
             num_frames.checked_mul(ACOUSTIC_DIM).ok_or(TeacherCacheError::Truncated)?;
         let token_bytes = num_tokens.checked_mul(5).ok_or(TeacherCacheError::Truncated)?;
-        let frame_bytes = frames_floats.checked_mul(4).ok_or(TeacherCacheError::Truncated)?;
+        let frame_bytes = frames_floats.checked_mul(2).ok_or(TeacherCacheError::Truncated)?;
         let total_len = TEACHER_CACHE_HEADER_LEN
             .checked_add(token_bytes)
             .and_then(|n| n.checked_add(frame_bytes))
@@ -865,16 +866,30 @@ impl TeacherCacheRecord {
         }
         let mut frames_135 = Vec::with_capacity(frames_floats);
         for _ in 0..frames_floats {
-            frames_135.push(f32::from_le_bytes([
-                bytes[pos],
-                bytes[pos + 1],
-                bytes[pos + 2],
-                bytes[pos + 3],
-            ]));
-            pos += 4;
+            frames_135.push(f16_to_f32(u16::from_le_bytes([bytes[pos], bytes[pos + 1]])));
+            pos += 2;
         }
 
         Ok((Self { voice_id, token_ids, stress, durations, frames_135 }, &bytes[pos..]))
+    }
+
+    /// Reads the next record of a cache file, or `None` at its end.
+    #[optimize(size)]
+    pub fn read_from(reader: &mut impl Read) -> Result<Option<Self>, TeacherCacheError> {
+        let mut bytes = Vec::new();
+        let truncated = |_| TeacherCacheError::Truncated;
+        reader.take(TEACHER_CACHE_HEADER_LEN as u64).read_to_end(&mut bytes).map_err(truncated)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        if bytes.len() < TEACHER_CACHE_HEADER_LEN {
+            return Err(TeacherCacheError::Truncated);
+        }
+        let field =
+            |at: usize| u64::from(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+        let payload = field(8) * 5 + field(12) * (ACOUSTIC_DIM as u64) * 2;
+        reader.take(payload).read_to_end(&mut bytes).map_err(truncated)?;
+        Self::decode(&bytes).map(Some)
     }
 
     /// Decodes a single exact-sized record, rejecting trailing bytes.
@@ -886,6 +901,49 @@ impl TeacherCacheRecord {
         }
         Ok(rec)
     }
+}
+
+/// One line of a reading corpus (`ids.jsonl`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorpusLine {
+    pub split: String,
+    pub text: String,
+    pub token_ids: Vec<u16>,
+    pub stress: Vec<i8>,
+}
+
+/// Parses one `{"id", "split", "text", "tokens", "stress"}` line of a reading corpus.
+#[optimize(size)]
+pub fn parse_corpus_line(line: &str) -> Result<CorpusLine, SafeTensorsError> {
+    let invalid = |what: &str| SafeTensorsError::InvalidJson(format!("corpus line: {what}"));
+    let JsonValue::Object(mut fields) = JsonParser::new(line).parse_value(0)? else {
+        return Err(invalid("not an object"));
+    };
+    let mut string = |name: &str| match fields.remove(name) {
+        Some(JsonValue::String(s)) => Ok(s),
+        _ => Err(invalid(name)),
+    };
+    let (split, text) = (string("split")?, string("text")?);
+    let mut numbers = |name: &str| match fields.remove(name) {
+        Some(JsonValue::Array(items)) => items
+            .into_iter()
+            .map(|item| match item {
+                JsonValue::Uint(n) if n < 128 => Ok(n as u8),
+                _ => Err(invalid(name)),
+            })
+            .collect::<Result<Vec<u8>, _>>(),
+        _ => Err(invalid(name)),
+    };
+    let (tokens, stress) = (numbers("tokens")?, numbers("stress")?);
+    if tokens.is_empty() || tokens.len() != stress.len() {
+        return Err(invalid("tokens and stress differ in length"));
+    }
+    Ok(CorpusLine {
+        split,
+        text,
+        token_ids: tokens.into_iter().map(u16::from).collect(),
+        stress: stress.into_iter().map(|s| s as i8).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -1051,7 +1109,7 @@ mod tests {
     #[test]
     fn teacher_cache_record_round_trip_and_validation() {
         let frames_135: Vec<f32> =
-            (0..2 * ACOUSTIC_DIM).map(|i| (i as f32 - 100.0) * 0.05).collect();
+            (0..2 * ACOUSTIC_DIM).map(|i| (i as f32 - 100.0) * 0.0625).collect();
         let rec1 = TeacherCacheRecord {
             voice_id: 2,
             token_ids: vec![10, 42, 7, 1024],
@@ -1102,5 +1160,38 @@ mod tests {
             TeacherCacheRecord::decode(&bytes1[..bytes1.len() - 1]),
             Err(TeacherCacheError::Truncated)
         ));
+    }
+
+    #[test]
+    fn teacher_cache_records_are_read_one_by_one() {
+        let rec = |tokens: usize, frames: usize| TeacherCacheRecord {
+            voice_id: 1,
+            token_ids: vec![3; tokens],
+            stress: vec![1; tokens],
+            durations: vec![2; tokens],
+            frames_135: vec![0.5; frames * ACOUSTIC_DIM],
+        };
+        let records = [rec(3, 6), rec(1, 2)];
+        let mut bytes = Vec::new();
+        for r in &records {
+            r.encode_into(&mut bytes).unwrap();
+        }
+        let mut reader = bytes.as_slice();
+        for r in &records {
+            assert_eq!(TeacherCacheRecord::read_from(&mut reader).unwrap().as_ref(), Some(r));
+        }
+        assert_eq!(TeacherCacheRecord::read_from(&mut reader).unwrap(), None);
+        let mut cut = &bytes[..bytes.len() - 1];
+        TeacherCacheRecord::read_from(&mut cut).unwrap();
+        assert!(TeacherCacheRecord::read_from(&mut cut).is_err());
+    }
+
+    #[test]
+    fn corpus_line_is_parsed() {
+        let line = r#"{"id": "a-1", "split": "train", "text": "東京。", "tokens": [1, 8, 2], "stress": [0, 2, 0]}"#;
+        let parsed = parse_corpus_line(line).unwrap();
+        assert_eq!((parsed.split.as_str(), parsed.text.as_str()), ("train", "東京。"));
+        assert_eq!((parsed.token_ids, parsed.stress), (vec![1, 8, 2], vec![0, 2, 0]));
+        assert!(parse_corpus_line(&line.replace("[0, 2, 0]", "[0, 2]")).is_err());
     }
 }

@@ -68,11 +68,16 @@ pub enum Phoneme {
     J = 42,
     F = 43,
     V = 44,
+    Fy = 45,
+    Ty = 46,
+    Dy = 47,
+    Kw = 48,
+    Gw = 49,
 }
 
 impl Phoneme {
     /// Total number of phoneme IDs in the inventory.
-    pub const COUNT: usize = 45;
+    pub const COUNT: usize = 50;
 
     /// Returns the numeric ID of this phoneme.
     #[inline]
@@ -129,6 +134,11 @@ impl Phoneme {
             42 => Some(Self::J),
             43 => Some(Self::F),
             44 => Some(Self::V),
+            45 => Some(Self::Fy),
+            46 => Some(Self::Ty),
+            47 => Some(Self::Dy),
+            48 => Some(Self::Kw),
+            49 => Some(Self::Gw),
             _ => None,
         }
     }
@@ -182,6 +192,11 @@ impl Phoneme {
             Self::J => "j",
             Self::F => "f",
             Self::V => "v",
+            Self::Fy => "fy",
+            Self::Ty => "ty",
+            Self::Dy => "dy",
+            Self::Kw => "kw",
+            Self::Gw => "gw",
         }
     }
 
@@ -234,6 +249,11 @@ impl Phoneme {
             "j" => Some(Self::J),
             "f" => Some(Self::F),
             "v" => Some(Self::V),
+            "fy" => Some(Self::Fy),
+            "ty" => Some(Self::Ty),
+            "dy" => Some(Self::Dy),
+            "kw" => Some(Self::Kw),
+            "gw" => Some(Self::Gw),
             _ => None,
         }
     }
@@ -447,17 +467,17 @@ fn digraph_phonemes(first: char, second: char) -> Option<&'static [Phoneme]> {
         ('フ', 'ィ') => &[F, I],
         ('フ', 'ェ') => &[F, E],
         ('フ', 'ォ') => &[F, O],
-        ('フ', 'ュ') => &[F, Y, U],
+        ('フ', 'ュ') => &[Fy, U],
         ('ヴ', 'ァ') => &[V, A],
         ('ヴ', 'ィ') => &[V, I],
         ('ヴ', 'ェ') => &[V, E],
         ('ヴ', 'ォ') => &[V, O],
         ('ヴ', 'ュ') => &[V, Y, U],
         ('テ', 'ィ') => &[T, I],
-        ('テ', 'ュ') => &[T, Y, U],
+        ('テ', 'ュ') => &[Ty, U],
         ('ト', 'ゥ') => &[T, U],
         ('デ', 'ィ') => &[D, I],
-        ('デ', 'ュ') => &[D, Y, U],
+        ('デ', 'ュ') => &[Dy, U],
         ('ド', 'ゥ') => &[D, U],
         ('ツ', 'ァ') => &[Ts, A],
         ('ツ', 'ィ') => &[Ts, I],
@@ -467,14 +487,14 @@ fn digraph_phonemes(first: char, second: char) -> Option<&'static [Phoneme]> {
         ('ウ', 'ェ') => &[W, E],
         ('ウ', 'ォ') => &[W, O],
         ('イ', 'ェ') => &[Y, E],
-        ('ク', 'ァ') => &[K, W, A],
-        ('ク', 'ィ') => &[K, W, I],
-        ('ク', 'ェ') => &[K, W, E],
-        ('ク', 'ォ') => &[K, W, O],
-        ('グ', 'ァ') => &[G, W, A],
-        ('グ', 'ィ') => &[G, W, I],
-        ('グ', 'ェ') => &[G, W, E],
-        ('グ', 'ォ') => &[G, W, O],
+        ('ク', 'ァ') | ('ク', 'ヮ') => &[Kw, A],
+        ('ク', 'ィ') => &[Kw, I],
+        ('ク', 'ェ') => &[Kw, E],
+        ('ク', 'ォ') => &[Kw, O],
+        ('グ', 'ァ') | ('グ', 'ヮ') => &[Gw, A],
+        ('グ', 'ィ') => &[Gw, I],
+        ('グ', 'ェ') => &[Gw, E],
+        ('グ', 'ォ') => &[Gw, O],
         ('ス', 'ィ') => &[S, I],
         ('ズ', 'ィ') => &[Z, I],
         _ => return None,
@@ -762,6 +782,11 @@ pub const fn phoneme_to_chibi_sym(ph: Phoneme) -> &'static str {
         Phoneme::J => "j",
         Phoneme::F => "f",
         Phoneme::V => "v",
+        Phoneme::Fy => "fy",
+        Phoneme::Ty => "ty",
+        Phoneme::Dy => "dy",
+        Phoneme::Kw => "kw",
+        Phoneme::Gw => "gw",
     }
 }
 
@@ -921,19 +946,13 @@ pub fn katakana_phrases_to_chibi_input(
         }
     }
 
-    if let Some(fp) = final_punct {
-        match fp {
-            "?" => {
-                syms.push("?");
-                stress.push(CHIBI_PITCH_NONE);
-            }
-            "!" => {
-                syms.push("!");
-                stress.push(CHIBI_PITCH_NONE);
-            }
-            _ => {}
-        }
-    }
+    // The teacher always heard a boundary before the end of its input.
+    syms.push(match final_punct {
+        Some("?") => "?",
+        Some("!") => "!",
+        _ => "_",
+    });
+    stress.push(CHIBI_PITCH_NONE);
 
     syms.push("<eos>");
     stress.push(CHIBI_PITCH_NONE);

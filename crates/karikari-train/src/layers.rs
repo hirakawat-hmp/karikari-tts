@@ -3,10 +3,10 @@
 //! Every layer implements explicit forward and backward passes and must be
 //! verified against central finite-difference gradients in unit tests.
 
+use crate::simd::{Layout, gemm_add};
 use karikari_core::quant::{pack_i4, pack_ternary5, quantize_absmean_ternary};
 
-/// Pure-Rust 4x4 register-tiled `Y[m, n] = bias[n] + X[m, k] * W[n, k]^T`.
-#[optimize(speed)]
+/// `Y[m, n] = bias[n] + X[m, k] * W[n, k]^T`
 fn sgemm_nt(
     x: &[f32],
     w: &[f32],
@@ -16,186 +16,22 @@ fn sgemm_nt(
     k: usize,
     out: &mut [f32],
 ) {
-    let mut b = 0usize;
-    while b + 4 <= m {
-        let x0 = &x[b * k..(b + 1) * k];
-        let x1 = &x[(b + 1) * k..(b + 2) * k];
-        let x2 = &x[(b + 2) * k..(b + 3) * k];
-        let x3 = &x[(b + 3) * k..(b + 4) * k];
-
-        let mut o = 0usize;
-        while o + 4 <= n {
-            let w0 = &w[o * k..(o + 1) * k];
-            let w1 = &w[(o + 1) * k..(o + 2) * k];
-            let w2 = &w[(o + 2) * k..(o + 3) * k];
-            let w3 = &w[(o + 3) * k..(o + 4) * k];
-
-            let (b0, b1, b2, b3) = match bias {
-                Some(bs) => (bs[o], bs[o + 1], bs[o + 2], bs[o + 3]),
-                None => (0.0, 0.0, 0.0, 0.0),
-            };
-            let (mut c00, mut c01, mut c02, mut c03) = (b0, b1, b2, b3);
-            let (mut c10, mut c11, mut c12, mut c13) = (b0, b1, b2, b3);
-            let (mut c20, mut c21, mut c22, mut c23) = (b0, b1, b2, b3);
-            let (mut c30, mut c31, mut c32, mut c33) = (b0, b1, b2, b3);
-
-            for i in 0..k {
-                let xv0 = x0[i];
-                let xv1 = x1[i];
-                let xv2 = x2[i];
-                let xv3 = x3[i];
-                let wv0 = w0[i];
-                let wv1 = w1[i];
-                let wv2 = w2[i];
-                let wv3 = w3[i];
-
-                c00 += xv0 * wv0;
-                c01 += xv0 * wv1;
-                c02 += xv0 * wv2;
-                c03 += xv0 * wv3;
-                c10 += xv1 * wv0;
-                c11 += xv1 * wv1;
-                c12 += xv1 * wv2;
-                c13 += xv1 * wv3;
-                c20 += xv2 * wv0;
-                c21 += xv2 * wv1;
-                c22 += xv2 * wv2;
-                c23 += xv2 * wv3;
-                c30 += xv3 * wv0;
-                c31 += xv3 * wv1;
-                c32 += xv3 * wv2;
-                c33 += xv3 * wv3;
-            }
-
-            let y0 = &mut out[b * n + o..b * n + o + 4];
-            y0[0] = c00;
-            y0[1] = c01;
-            y0[2] = c02;
-            y0[3] = c03;
-            let y1 = &mut out[(b + 1) * n + o..(b + 1) * n + o + 4];
-            y1[0] = c10;
-            y1[1] = c11;
-            y1[2] = c12;
-            y1[3] = c13;
-            let y2 = &mut out[(b + 2) * n + o..(b + 2) * n + o + 4];
-            y2[0] = c20;
-            y2[1] = c21;
-            y2[2] = c22;
-            y2[3] = c23;
-            let y3 = &mut out[(b + 3) * n + o..(b + 3) * n + o + 4];
-            y3[0] = c30;
-            y3[1] = c31;
-            y3[2] = c32;
-            y3[3] = c33;
-            o += 4;
-        }
-        while o < n {
-            let wo = &w[o * k..(o + 1) * k];
-            let bo = bias.map_or(0.0, |bs| bs[o]);
-            let (mut c0, mut c1, mut c2, mut c3) = (bo, bo, bo, bo);
-            for i in 0..k {
-                let wv = wo[i];
-                c0 += x0[i] * wv;
-                c1 += x1[i] * wv;
-                c2 += x2[i] * wv;
-                c3 += x3[i] * wv;
-            }
-            out[b * n + o] = c0;
-            out[(b + 1) * n + o] = c1;
-            out[(b + 2) * n + o] = c2;
-            out[(b + 3) * n + o] = c3;
-            o += 1;
-        }
-        b += 4;
+    match bias {
+        Some(bias) => out.chunks_exact_mut(n).for_each(|row| row.copy_from_slice(bias)),
+        None => out.fill(0.0),
     }
-    while b < m {
-        let xb = &x[b * k..(b + 1) * k];
-        let yb = &mut out[b * n..(b + 1) * n];
-        for o in 0..n {
-            let wo = &w[o * k..(o + 1) * k];
-            let mut acc = bias.map_or(0.0, |bs| bs[o]);
-            for i in 0..k {
-                acc += xb[i] * wo[i];
-            }
-            yb[o] = acc;
-        }
-        b += 1;
-    }
+    gemm_add(x, Layout::Rows, w, Layout::Columns, m, k, n, out);
 }
 
-/// Pure-Rust 4-row-tiled `dX[m, k] = dY[m, n] * W[n, k]` (contiguous inner loop over `k`).
-#[optimize(speed)]
+/// `dX[m, k] = dY[m, n] * W[n, k]`
 fn sgemm_nn(dy: &[f32], w: &[f32], m: usize, n: usize, k: usize, dx: &mut [f32]) {
     dx.fill(0.0);
-    let mut b = 0usize;
-    while b + 4 <= m {
-        let (dx0, rest) = dx[b * k..(b + 4) * k].split_at_mut(k);
-        let (dx1, rest) = rest.split_at_mut(k);
-        let (dx2, dx3) = rest.split_at_mut(k);
-        let dy0 = &dy[b * n..(b + 1) * n];
-        let dy1 = &dy[(b + 1) * n..(b + 2) * n];
-        let dy2 = &dy[(b + 2) * n..(b + 3) * n];
-        let dy3 = &dy[(b + 3) * n..(b + 4) * n];
-
-        for o in 0..n {
-            let g0 = dy0[o];
-            let g1 = dy1[o];
-            let g2 = dy2[o];
-            let g3 = dy3[o];
-            let wo = &w[o * k..(o + 1) * k];
-            for i in 0..k {
-                let wi = wo[i];
-                dx0[i] += g0 * wi;
-                dx1[i] += g1 * wi;
-                dx2[i] += g2 * wi;
-                dx3[i] += g3 * wi;
-            }
-        }
-        b += 4;
-    }
-    while b < m {
-        let dxb = &mut dx[b * k..(b + 1) * k];
-        let dyb = &dy[b * n..(b + 1) * n];
-        for o in 0..n {
-            let g = dyb[o];
-            let wo = &w[o * k..(o + 1) * k];
-            for i in 0..k {
-                dxb[i] += g * wo[i];
-            }
-        }
-        b += 1;
-    }
+    gemm_add(dy, Layout::Rows, w, Layout::Rows, m, n, k, dx);
 }
 
-/// Pure-Rust L1-resident `dW[n, k] += dY[m, n]^T * X[m, k]` (each `dW` row updated once per utterance).
-#[optimize(speed)]
+/// `dW[n, k] += dY[m, n]^T * X[m, k]`
 fn sgemm_tn_add(dy: &[f32], x: &[f32], m: usize, n: usize, k: usize, dw: &mut [f32]) {
-    for o in 0..n {
-        let dwo = &mut dw[o * k..(o + 1) * k];
-        let mut b = 0usize;
-        while b + 4 <= m {
-            let g0 = dy[b * n + o];
-            let g1 = dy[(b + 1) * n + o];
-            let g2 = dy[(b + 2) * n + o];
-            let g3 = dy[(b + 3) * n + o];
-            let x0 = &x[b * k..(b + 1) * k];
-            let x1 = &x[(b + 1) * k..(b + 2) * k];
-            let x2 = &x[(b + 2) * k..(b + 3) * k];
-            let x3 = &x[(b + 3) * k..(b + 4) * k];
-            for i in 0..k {
-                dwo[i] += g0 * x0[i] + g1 * x1[i] + g2 * x2[i] + g3 * x3[i];
-            }
-            b += 4;
-        }
-        while b < m {
-            let g = dy[b * n + o];
-            let xb = &x[b * k..(b + 1) * k];
-            for i in 0..k {
-                dwo[i] += g * xb[i];
-            }
-            b += 1;
-        }
-    }
+    gemm_add(dy, Layout::Columns, x, Layout::Rows, n, m, k, dw);
 }
 
 /// Row-major dense linear projection `y = x W^T + b` over `batch` frames.

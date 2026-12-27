@@ -5,12 +5,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use karikari_core::g2p::{is_chibi_edge, is_chibi_phone};
-use karikari_core::quant::ternary5_byte_len;
 
-use crate::acoustic::{
-    FilmWeights, RgLruWeights, read_bytes, read_f16_vec, read_f32_le, read_rglru, read_u16_le,
-    run_hybrid_trunk,
-};
+use crate::acoustic::{Trunk, read_f16_vec, read_u16_le};
 use crate::math::{expf, lnf, roundf};
 
 /// Fixed binary header size for `SectionKind::DurationModel`.
@@ -43,6 +39,8 @@ pub struct DurationConfig {
     pub hidden_dim: usize,
     pub kernel_size: usize,
     pub num_loops: usize,
+    /// Whether every second loop's `RgLru` runs from the last token to the first.
+    pub bidirectional: bool,
     pub out_dim: usize,
 }
 
@@ -60,19 +58,10 @@ pub struct ExpandedFrames {
 #[derive(Debug, Clone)]
 pub struct DurationModel {
     pub config: DurationConfig,
-    pw_expand_packed: Vec<u8>,
-    pw_expand_scale: f32,
-    pw_project_packed: Vec<u8>,
-    pw_project_scale: f32,
+    trunk: Trunk,
     tok_emb: Vec<f32>,
     stress_emb: Vec<f32>,
     voice_emb: Vec<f32>,
-    dw_weight: Vec<f32>,
-    dw_bias: Vec<f32>,
-    rglrus: Vec<RgLruWeights>,
-    norm_gamma: Vec<f32>,
-    films: Vec<FilmWeights>,
-    out_norm_gamma: Vec<f32>,
     head_weight: Vec<f32>,
     head_bias: Vec<f32>,
 }
@@ -96,7 +85,12 @@ impl DurationModel {
         let kernel_size = read_u16_le(bytes, &mut cursor).ok_or(DurationError::TooShort)? as usize;
         let num_loops = read_u16_le(bytes, &mut cursor).ok_or(DurationError::TooShort)? as usize;
         let out_dim = read_u16_le(bytes, &mut cursor).ok_or(DurationError::TooShort)? as usize;
-        // Skip 6 reserved bytes.
+        let bidirectional = match bytes[cursor] {
+            0 => false,
+            1 => true,
+            _ => return Err(DurationError::InvalidConfig),
+        };
+        // The last 5 bytes are reserved.
         cursor += 6;
 
         if vocab_size == 0
@@ -112,55 +106,24 @@ impl DurationModel {
             return Err(DurationError::InvalidConfig);
         }
 
-        let exp_bytes = hidden_dim
-            .checked_mul(ternary5_byte_len(channels))
-            .ok_or(DurationError::InvalidConfig)?;
-        let pw_expand_packed = read_bytes(bytes, &mut cursor, exp_bytes)
-            .ok_or(DurationError::TruncatedPayload)?
-            .to_vec();
-        let pw_expand_scale =
-            read_f32_le(bytes, &mut cursor).ok_or(DurationError::TruncatedPayload)?;
-
-        let proj_bytes = channels
-            .checked_mul(ternary5_byte_len(hidden_dim))
-            .ok_or(DurationError::InvalidConfig)?;
-        let pw_project_packed = read_bytes(bytes, &mut cursor, proj_bytes)
-            .ok_or(DurationError::TruncatedPayload)?
-            .to_vec();
-        let pw_project_scale =
-            read_f32_le(bytes, &mut cursor).ok_or(DurationError::TruncatedPayload)?;
-
-        let tok_emb =
-            read_f16_vec(bytes, &mut cursor, vocab_size * channels).ok_or(AcousticTrunc)?;
-        let stress_emb = read_f16_vec(bytes, &mut cursor, stress_size * channels)
-            .ok_or(DurationError::TruncatedPayload)?;
-        let voice_emb = read_f16_vec(bytes, &mut cursor, num_voices * channels)
-            .ok_or(DurationError::TruncatedPayload)?;
-        let dw_weight = read_f16_vec(bytes, &mut cursor, kernel_size * channels)
-            .ok_or(DurationError::TruncatedPayload)?;
-        let dw_bias =
-            read_f16_vec(bytes, &mut cursor, channels).ok_or(DurationError::TruncatedPayload)?;
-
-        let mut rglrus = Vec::with_capacity(num_loops);
-        for _ in 0..num_loops {
-            rglrus.push(
-                read_rglru(bytes, &mut cursor, channels).ok_or(DurationError::TruncatedPayload)?,
-            );
-        }
-        let norm_gamma =
-            read_f16_vec(bytes, &mut cursor, channels).ok_or(DurationError::TruncatedPayload)?;
-
-        let mut films = Vec::with_capacity(num_loops);
-        for _ in 0..num_loops {
-            let gamma = read_f16_vec(bytes, &mut cursor, channels)
-                .ok_or(DurationError::TruncatedPayload)?;
-            let beta = read_f16_vec(bytes, &mut cursor, channels)
-                .ok_or(DurationError::TruncatedPayload)?;
-            films.push(FilmWeights { gamma, beta });
-        }
-
-        let out_norm_gamma =
-            read_f16_vec(bytes, &mut cursor, channels).ok_or(DurationError::TruncatedPayload)?;
+        let (trunk, (tok_emb, stress_emb, voice_emb)) = Trunk::read(
+            bytes,
+            &mut cursor,
+            channels,
+            hidden_dim,
+            kernel_size,
+            num_loops,
+            1,
+            bidirectional,
+            |cursor| {
+                Some((
+                    read_f16_vec(bytes, cursor, vocab_size * channels)?,
+                    read_f16_vec(bytes, cursor, stress_size * channels)?,
+                    read_f16_vec(bytes, cursor, num_voices * channels)?,
+                ))
+            },
+        )
+        .ok_or(DurationError::TruncatedPayload)?;
         let head_weight = read_f16_vec(bytes, &mut cursor, out_dim * channels)
             .ok_or(DurationError::TruncatedPayload)?;
         let head_bias =
@@ -175,21 +138,13 @@ impl DurationModel {
                 hidden_dim,
                 kernel_size,
                 num_loops,
+                bidirectional,
                 out_dim,
             },
-            pw_expand_packed,
-            pw_expand_scale,
-            pw_project_packed,
-            pw_project_scale,
+            trunk,
             tok_emb,
             stress_emb,
             voice_emb,
-            dw_weight,
-            dw_bias,
-            rglrus,
-            norm_gamma,
-            films,
-            out_norm_gamma,
             head_weight,
             head_bias,
         })
@@ -218,7 +173,6 @@ impl DurationModel {
         }
 
         let c = self.config.channels;
-        let h = self.config.hidden_dim;
         let voice_vec = &self.voice_emb[voice_id * c..(voice_id + 1) * c];
 
         let mut cur = vec![0.0f32; n * c];
@@ -233,26 +187,7 @@ impl DurationModel {
             }
         }
 
-        let mut normed_out = vec![0.0f32; n * c];
-        run_hybrid_trunk(
-            &mut cur,
-            n,
-            c,
-            h,
-            self.config.kernel_size,
-            self.config.num_loops,
-            &self.dw_weight,
-            &self.dw_bias,
-            &self.rglrus,
-            &self.norm_gamma,
-            &self.pw_expand_packed,
-            self.pw_expand_scale,
-            &self.pw_project_packed,
-            self.pw_project_scale,
-            &self.films,
-            &self.out_norm_gamma,
-            &mut normed_out,
-        );
+        let normed_out = self.trunk.run(cur, n);
 
         let mut out = vec![0.0f32; n * 2];
         for i in 0..n {
@@ -294,13 +229,6 @@ impl DurationModel {
             durations.push(if present { frames } else { 0 });
         }
         Ok(durations)
-    }
-}
-
-struct AcousticTrunc;
-impl From<AcousticTrunc> for DurationError {
-    fn from(_: AcousticTrunc) -> Self {
-        Self::TruncatedPayload
     }
 }
 

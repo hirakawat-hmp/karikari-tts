@@ -12,6 +12,8 @@
 //! where `h[-1, c] = 0`, `C_CONST = 8.0`, and `EPS = 1e-6` ensures smooth
 //! derivatives even when `a[t, c]` approaches `1.0`.
 
+use crate::simd;
+
 const C_CONST: f32 = 8.0;
 const SQRT_EPS: f32 = 1e-6;
 
@@ -162,25 +164,30 @@ impl RgLru {
 
         let sp: Vec<f32> = self.a_param.iter().map(|&p| softplus(p)).collect();
 
-        for t in 0..seq_len {
-            let base = t * c;
-            for ch in 0..c {
-                let idx = base + ch;
-                let xv = x[idx];
-                let r = sigmoid(self.w_r[ch] * xv + self.b_r[ch]);
-                let i = sigmoid(self.w_i[ch] * xv + self.b_i[ch]);
-                let a = (-C_CONST * sp[ch] * r).exp();
-                let s = (1.0 - a * a + SQRT_EPS).sqrt();
-                let h_prev = if t == 0 { 0.0 } else { self.cached_h[idx - c] };
-                let h = a * h_prev + s * (i * xv);
+        let rate: Vec<f32> = sp.iter().map(|s| -C_CONST * s).collect();
 
-                self.cached_r[idx] = r;
-                self.cached_i[idx] = i;
-                self.cached_a[idx] = a;
-                self.cached_s[idx] = s;
-                self.cached_h[idx] = h;
-                out[idx] = h;
+        for t in 0..seq_len {
+            let row = t * c..(t + 1) * c;
+            let x = &x[row.clone()];
+            let r = &mut self.cached_r[row.clone()];
+            let i = &mut self.cached_i[row.clone()];
+            let a = &mut self.cached_a[row.clone()];
+            simd::gate(x, &self.w_r, &self.b_r, r);
+            simd::gate(x, &self.w_i, &self.b_i, i);
+            simd::decay(&rate, r, a);
+            let s = &mut self.cached_s[row.clone()];
+            let (before, now) = self.cached_h.split_at_mut(t * c);
+            let now = &mut now[..c];
+            for ch in 0..c {
+                s[ch] = (1.0 - a[ch] * a[ch] + SQRT_EPS).sqrt();
+                now[ch] = s[ch] * (i[ch] * x[ch]);
             }
+            if t > 0 {
+                for ((now, a), before) in now.iter_mut().zip(a.iter()).zip(&before[(t - 1) * c..]) {
+                    *now += a * before;
+                }
+            }
+            out[row].copy_from_slice(now);
         }
     }
 

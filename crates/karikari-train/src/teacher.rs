@@ -6,7 +6,9 @@
 //! 135-dim acoustic distillation targets (`TeacherCacheRecord`) without PyTorch.
 
 use std::fmt;
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use karikari_core::g2p::{
     CHIBI_BOS, CHIBI_EOS, CHIBI_EXCLAMATION, CHIBI_PAD, CHIBI_PAUSE, CHIBI_PITCH_FALL,
@@ -17,7 +19,10 @@ pub use karikari_core::g2p::{
 };
 use karikari_core::{ACOUSTIC_DIM, HARMONIC_DIM, NOISE_DIM};
 
-use crate::safetensors::{SafeTensors, SafeTensorsError, TeacherCacheError, TeacherCacheRecord};
+use crate::safetensors::{
+    SafeTensors, SafeTensorsError, TeacherCacheError, TeacherCacheRecord, parse_corpus_line,
+};
+use crate::simd::{Layout, gemm_add, softmax};
 
 // --- Pure-Rust ChibiTTS Forward Engine ---
 
@@ -536,7 +541,9 @@ impl ChibiTtsTeacher {
         let mut dw_out = vec![0.0f32; seq_len * c];
         let mut ff_mid = vec![0.0f32; seq_len * self.config.feedforward];
         let mut ff_out = vec![0.0f32; seq_len * c];
-        let mut scores = vec![0.0f32; seq_len];
+        let mut scores = vec![0.0f32; seq_len * seq_len];
+        let [mut queries, mut keys, mut values, mut mixed] =
+            [(); 4].map(|()| vec![0.0f32; seq_len * head_dim]);
         let scale = 1.0 / (head_dim as f32).sqrt();
 
         for blk in &stack.blocks {
@@ -565,40 +572,26 @@ impl ChibiTtsTeacher {
                 }
             }
 
-            attn_ctx.fill(0.0);
             for h in 0..heads {
-                let h_off = h * head_dim;
+                // One head's queries (scaled), keys and values, each `[seq_len, head_dim]`.
                 for t in 0..seq_len {
-                    let q = &qkv[t * 3 * c + h_off..t * 3 * c + h_off + head_dim];
-                    let mut max_s = f32::NEG_INFINITY;
-                    for s in 0..seq_len {
-                        let k_vec = &qkv[s * 3 * c + c + h_off..s * 3 * c + c + h_off + head_dim];
-                        let mut dot = 0.0f32;
-                        for d in 0..head_dim {
-                            dot += q[d] * k_vec[d];
-                        }
-                        let sc = dot * scale;
-                        scores[s] = sc;
-                        if sc > max_s {
-                            max_s = sc;
-                        }
+                    let row = &qkv[t * 3 * c..(t + 1) * 3 * c];
+                    let to = t * head_dim..(t + 1) * head_dim;
+                    let from = |part: usize| &row[part * c + h * head_dim..][..head_dim];
+                    for (q, v) in queries[to.clone()].iter_mut().zip(from(0)) {
+                        *q = v * scale;
                     }
-                    let mut sum_exp = 0.0f32;
-                    for sc in &mut scores[..seq_len] {
-                        let e = (*sc - max_s).exp();
-                        *sc = e;
-                        sum_exp += e;
-                    }
-                    let inv_sum = 1.0 / sum_exp;
-                    let out_h = &mut attn_ctx[t * c + h_off..t * c + h_off + head_dim];
-                    for (s, &w_raw) in scores[..seq_len].iter().enumerate() {
-                        let w = w_raw * inv_sum;
-                        let v_vec =
-                            &qkv[s * 3 * c + 2 * c + h_off..s * 3 * c + 2 * c + h_off + head_dim];
-                        for d in 0..head_dim {
-                            out_h[d] += w * v_vec[d];
-                        }
-                    }
+                    keys[to.clone()].copy_from_slice(from(1));
+                    values[to].copy_from_slice(from(2));
+                }
+                let (n, d, by_rows) = (seq_len, head_dim, Layout::Rows);
+                scores.fill(0.0);
+                gemm_add(&queries, by_rows, &keys, Layout::Columns, n, d, n, &mut scores);
+                scores.chunks_exact_mut(n).for_each(softmax);
+                mixed.fill(0.0);
+                gemm_add(&scores, by_rows, &values, by_rows, n, n, d, &mut mixed);
+                for (to, from) in attn_ctx.chunks_exact_mut(c).zip(mixed.chunks_exact(d)) {
+                    to[h * d..(h + 1) * d].copy_from_slice(from);
                 }
             }
 
@@ -665,35 +658,10 @@ fn layer_norm_forward(
     }
 }
 
-#[optimize(speed)]
 fn linear_forward(lin: &LinearWeights, x: &[f32], rows: usize, out: &mut [f32]) {
-    let in_d = lin.in_dim;
-    let out_d = lin.out_dim;
-    for r in 0..rows {
-        let xr = &x[r * in_d..(r + 1) * in_d];
-        let yr = &mut out[r * out_d..(r + 1) * out_d];
-        for o in 0..out_d {
-            let wr = &lin.weight[o * in_d..(o + 1) * in_d];
-            let mut acc0 = 0.0f32;
-            let mut acc1 = 0.0f32;
-            let mut acc2 = 0.0f32;
-            let mut acc3 = 0.0f32;
-            let mut i = 0usize;
-            while i + 4 <= in_d {
-                acc0 += xr[i] * wr[i];
-                acc1 += xr[i + 1] * wr[i + 1];
-                acc2 += xr[i + 2] * wr[i + 2];
-                acc3 += xr[i + 3] * wr[i + 3];
-                i += 4;
-            }
-            let mut acc = (acc0 + acc1) + (acc2 + acc3) + lin.bias[o];
-            while i < in_d {
-                acc += xr[i] * wr[i];
-                i += 1;
-            }
-            yr[o] = acc;
-        }
-    }
+    let (k, n) = (lin.in_dim, lin.out_dim);
+    out.chunks_exact_mut(n).for_each(|row| row.copy_from_slice(&lin.bias));
+    gemm_add(x, Layout::Rows, &lin.weight, Layout::Columns, rows, k, n, out);
 }
 
 #[optimize(speed)]
@@ -743,36 +711,100 @@ fn conv1d_forward(conv: &Conv1dWeights, x: &[f32], seq_len: usize, out: &mut [f3
 
 // --- Multi-record KKTC cache file helpers ---
 
-/// Writes a sequence of `TeacherCacheRecord`s as concatenated `KKTC` binary records.
+/// Runs the teacher over `corpus` on `num_threads` threads and writes one `KKTC` record for each
+/// utterance to `path`, in order. Returns the number of frames written.
 #[optimize(size)]
-pub fn write_teacher_cache(
+pub fn dump_teacher_cache(
+    teacher: &ChibiTtsTeacher,
+    corpus: &[AnnotatedUtterance],
+    num_threads: usize,
     path: &Path,
-    records: &[TeacherCacheRecord],
+) -> Result<usize, TeacherError> {
+    /// Utterances whose frames are held in memory before they are written.
+    const CHUNK: usize = 512;
+    let io = |e: std::io::Error| TeacherError::Io(e.to_string());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(io)?;
+    }
+    let mut file = std::fs::File::create(path).map_err(io)?;
+    let mut frames = 0usize;
+    for chunk in corpus.chunks(CHUNK) {
+        // Each thread takes the next utterance when it is free, since their lengths differ a lot.
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::new();
+            while let Some((i, u)) =
+                Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|i| Some((i, chunk.get(i)?)))
+            {
+                let rec = teacher.synthesize_features(&u.token_ids, &u.stress, u.voice_id, 1.0)?;
+                done.push((i, rec.num_frames(), rec.encode()?));
+            }
+            Ok::<_, TeacherError>(done)
+        };
+        let mut records = Vec::with_capacity(chunk.len());
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..num_threads.max(1)).map(|_| s.spawn(work)).collect();
+            for handle in handles {
+                records.extend(handle.join().expect("teacher worker thread panicked")?);
+            }
+            Ok::<_, TeacherError>(())
+        })?;
+        records.sort_unstable_by_key(|&(i, ..)| i);
+        for (_, n, bytes) in &records {
+            frames += n;
+            file.write_all(bytes).map_err(io)?;
+        }
+    }
+    Ok(frames)
+}
+
+/// Reads all concatenated `KKTC` records from `path` and gives each to `visit`, so that the whole
+/// file is never in memory at once.
+#[optimize(size)]
+pub fn for_each_cached(
+    path: &Path,
+    mut visit: impl FnMut(TeacherCacheRecord),
 ) -> Result<(), TeacherError> {
-    let mut buf = Vec::new();
-    for rec in records {
-        rec.encode_into(&mut buf)?;
+    let file = std::fs::File::open(path).map_err(|e| TeacherError::Io(e.to_string()))?;
+    let mut reader = std::io::BufReader::new(file);
+    while let Some(rec) = TeacherCacheRecord::read_from(&mut reader)? {
+        visit(rec);
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| TeacherError::Io(e.to_string()))?;
-    }
-    std::fs::write(path, buf).map_err(|e| TeacherError::Io(e.to_string()))
+    Ok(())
 }
 
 /// Reads all concatenated `KKTC` records from `path`.
 #[optimize(size)]
 pub fn read_teacher_cache(path: &Path) -> Result<Vec<TeacherCacheRecord>, TeacherError> {
-    let bytes = std::fs::read(path).map_err(|e| TeacherError::Io(e.to_string()))?;
-    let mut rest = bytes.as_slice();
     let mut records = Vec::new();
-    while !rest.is_empty() {
-        let (rec, next) = TeacherCacheRecord::decode_prefix(rest)?;
-        records.push(rec);
-        rest = next;
-    }
+    for_each_cached(path, |rec| records.push(rec))?;
     Ok(records)
+}
+
+/// Reads the utterances of `split` from a reading corpus (one JSON object per line), once for each
+/// of the two default voices.
+#[optimize(size)]
+pub fn read_corpus(path: &Path, split: &str) -> Result<Vec<AnnotatedUtterance>, TeacherError> {
+    let text = std::fs::read_to_string(path).map_err(|e| TeacherError::Io(e.to_string()))?;
+    let mut corpus = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let line =
+            parse_corpus_line(line).map_err(|e| TeacherError::InvalidInput(e.to_string()))?;
+        if line.split != split {
+            continue;
+        }
+        for voice_id in 0..2 {
+            corpus.push(AnnotatedUtterance {
+                id: corpus.len(),
+                is_eval: split != "train",
+                category: UtteranceCategory::Standard,
+                voice_id,
+                token_ids: line.token_ids.clone(),
+                stress: line.stress.clone(),
+            });
+        }
+    }
+    Ok(corpus)
 }
 
 // --- Built-in Curated Japanese Accent-Annotated Corpus for Reproducible Ablations ---
@@ -1012,6 +1044,7 @@ pub fn builtin_japanese_corpus() -> Vec<AnnotatedUtterance> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safetensors::{f16_to_f32, f32_to_f16};
 
     #[test]
     fn devoice_v2_matches_chibi_tts_rules() {
@@ -1184,7 +1217,11 @@ mod tests {
         assert_eq!(rec.num_frames(), expected_frames);
         assert!(rec.frames_135.iter().all(|v| v.is_finite()));
 
-        // Multi-record KKTC roundtrip
+        // Multi-record KKTC roundtrip. The frames are kept in half precision.
+        let mut rec = rec;
+        for v in &mut rec.frames_135 {
+            *v = f16_to_f32(f32_to_f16(*v));
+        }
         let mut buf = Vec::new();
         rec.encode_into(&mut buf).unwrap();
         rec.encode_into(&mut buf).unwrap();

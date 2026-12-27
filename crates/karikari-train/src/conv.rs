@@ -5,16 +5,7 @@
 //! `slice[t * C .. (t + 1) * C]`.
 
 use crate::layers::{BitLinear, RmsNorm};
-
-#[inline]
-fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
+use crate::simd;
 
 /// 1D depthwise convolution over `[T, C]` with odd kernel size and centered same-padding.
 ///
@@ -126,22 +117,14 @@ impl Silu {
     #[optimize(speed)]
     pub fn forward(x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), out.len());
-        for i in 0..x.len() {
-            let v = x[i];
-            out[i] = v * sigmoid(v);
-        }
+        simd::silu(x, out);
     }
 
     #[optimize(speed)]
     pub fn backward(x: &[f32], grad_out: &[f32], grad_x: &mut [f32]) {
         assert_eq!(x.len(), grad_out.len());
         assert_eq!(x.len(), grad_x.len());
-        for i in 0..x.len() {
-            let v = x[i];
-            let s = sigmoid(v);
-            let ds = s * (1.0 + v * (1.0 - s));
-            grad_x[i] = grad_out[i] * ds;
-        }
+        simd::silu_backward(x, grad_out, grad_x);
     }
 }
 

@@ -1,11 +1,8 @@
-//! Rule-based Japanese text normalization, number/date/time/unit reading,
+//! Rule-based Japanese text normalization, numbers written out in kanji,
 //! and streaming-friendly clause chunking.
 
 use alloc::string::String;
 use alloc::vec::Vec;
-
-const DIGITS: [&str; 10] =
-    ["ゼロ", "イチ", "ニ", "サン", "ヨン", "ゴ", "ロク", "ナナ", "ハチ", "キュウ"];
 
 /// Normalizes full-width ASCII (`！`..`～`, including digits `０`..`９`, Latin letters,
 /// `％`, `.`, `-`, etc.) to half-width, converts full-width spaces (`\u{3000}`) to `' '`,
@@ -53,491 +50,125 @@ pub fn normalize_text(input: &str) -> String {
     out
 }
 
-/// Appends the reading of a 1..=9999 Japanese four-digit group.
-///
-/// When `is_higher_group` is `true` (e.g., the `万`/`億` multiplier), `1000` is read
-/// as `"イッセン"` (as in `1000万` -> `"イッセンマン"`).
+/// Largest number that is read with its place values. Longer ones are read digit by digit.
+const MAX_PLACES: u64 = 9_999_999_999_999_999;
+
+/// Rewrites the Arabic numerals of a normalized text as kanji numerals (`1,300` becomes `千三百`,
+/// `3.5` becomes `三点五`) and spells out times like `10:30` and units after a number, so that
+/// everything after this step only has to read Japanese words.
 #[optimize(size)]
-fn push_under_10000(v: u64, is_higher_group: bool, out: &mut String) {
-    let thousands = (v / 1000) % 10;
-    let hundreds = (v / 100) % 10;
-    let tens = (v / 10) % 10;
-    let ones = v % 10;
-
-    match thousands {
-        0 => {}
-        1 => out.push_str(if is_higher_group { "イッセン" } else { "セン" }),
-        3 => out.push_str("サンゼン"),
-        8 => out.push_str("ハッセン"),
-        d => {
-            out.push_str(DIGITS[d as usize]);
-            out.push_str("セン");
-        }
-    }
-
-    match hundreds {
-        0 => {}
-        1 => out.push_str("ヒャク"),
-        3 => out.push_str("サンビャク"),
-        6 => out.push_str("ロッピャク"),
-        8 => out.push_str("ハッピャク"),
-        d => {
-            out.push_str(DIGITS[d as usize]);
-            out.push_str("ヒャク");
-        }
-    }
-
-    match tens {
-        0 => {}
-        1 => out.push_str("ジュウ"),
-        d => {
-            out.push_str(DIGITS[d as usize]);
-            out.push_str("ジュウ");
-        }
-    }
-
-    if ones > 0 {
-        out.push_str(DIGITS[ones as usize]);
-    }
-}
-
-/// Converts a non-negative integer (`0..=999_999_999_999` and up to `u64::MAX`)
-/// into its katakana reading with exact rendaku and euphony rules.
-#[optimize(size)]
-pub fn read_integer(n: u64) -> String {
-    if n == 0 {
-        return String::from("ゼロ");
-    }
-
-    let mut out = String::new();
-    let units: [(u64, &str, bool); 5] = [
-        (10_000_000_000_000_000, "ケイ", true),
-        (1_000_000_000_000, "チョウ", true),
-        (100_000_000, "オク", true),
-        (10_000, "マン", true),
-        (1, "", false),
+pub fn write_out_numbers(text: &str) -> String {
+    const UNITS: [(&str, &str); 14] = [
+        ("%", "パーセント"),
+        ("℃", "度"),
+        ("°C", "度"),
+        ("km", "キロメートル"),
+        ("cm", "センチメートル"),
+        ("mm", "ミリメートル"),
+        ("kg", "キログラム"),
+        ("mg", "ミリグラム"),
+        ("ml", "ミリリットル"),
+        ("mL", "ミリリットル"),
+        ("GB", "ギガバイト"),
+        ("MB", "メガバイト"),
+        ("KB", "キロバイト"),
+        ("kB", "キロバイト"),
     ];
-
-    let mut rem = n;
-    for (divisor, suffix, higher) in units {
-        let group = rem / divisor;
-        if group > 0 {
-            push_under_10000(group, higher, &mut out);
-            out.push_str(suffix);
-            rem %= divisor;
-        }
-    }
-    out
-}
-
-/// Converts a numeric string (optional `-`, integer part with optional commas,
-/// optional decimal fraction like `"3.14"`) into katakana.
-#[optimize(size)]
-pub fn read_decimal(num_str: &str) -> Option<String> {
-    let s = num_str.trim();
-    if s.is_empty() {
-        return None;
-    }
-
-    let (neg, rest) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s),
-    };
-    if rest.is_empty() {
-        return None;
-    }
-
-    let (int_part, frac_part) = match rest.split_once('.') {
-        Some((i, f)) => {
-            if i.is_empty() || f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if !c.is_ascii_digit() {
+            let negative = c == '-'
+                && rest[1..].starts_with(|c: char| c.is_ascii_digit())
+                && !out.ends_with(|c: char| c.is_alphanumeric());
+            if negative {
+                out.push_str("マイナス")
+            } else {
+                out.push(c)
             }
-            (i, Some(f))
-        }
-        None => (rest, None),
-    };
-
-    let int_val = parse_uint_with_commas(int_part)?;
-    let mut out = String::new();
-    if neg {
-        out.push_str("マイナス");
-    }
-    out.push_str(&read_integer(int_val));
-
-    if let Some(frac) = frac_part {
-        out.push_str("テン");
-        for b in frac.bytes() {
-            out.push_str(DIGITS[(b - b'0') as usize]);
-        }
-    }
-    Some(out)
-}
-
-/// Reads a calendar year with `年` (handling `4年` -> `ヨネン`, `2024年` -> `ニセンニジュウヨネン`).
-#[optimize(size)]
-pub fn read_year(year: u64) -> String {
-    let mut base = read_integer(year);
-    if year % 10 == 4 && base.ends_with("ヨン") {
-        base.truncate(base.len() - "ヨン".len());
-        base.push('ヨ');
-    }
-    base.push_str("ネン");
-    base
-}
-
-/// Reads a calendar month `1..=12` with `月`.
-#[optimize(size)]
-pub fn read_month(month: u64) -> Option<String> {
-    let reading = match month {
-        1 => "イチガツ",
-        2 => "ニガツ",
-        3 => "サンガツ",
-        4 => "シガツ",
-        5 => "ゴガツ",
-        6 => "ロクガツ",
-        7 => "シチガツ",
-        8 => "ハチガツ",
-        9 => "クガツ",
-        10 => "ジュウガツ",
-        11 => "ジュウイチガツ",
-        12 => "ジュウニガツ",
-        _ => return None,
-    };
-    Some(String::from(reading))
-}
-
-/// Reads a day of month `1..=31` with `日`, including all irregular readings.
-#[optimize(size)]
-pub fn read_day(day: u64) -> Option<String> {
-    let special = match day {
-        1 => Some("ツイタチ"),
-        2 => Some("フツカ"),
-        3 => Some("ミッカ"),
-        4 => Some("ヨッカ"),
-        5 => Some("イツカ"),
-        6 => Some("ムイカ"),
-        7 => Some("ナノカ"),
-        8 => Some("ヨウカ"),
-        9 => Some("ココノカ"),
-        10 => Some("トオカ"),
-        14 => Some("ジュウヨッカ"),
-        17 => Some("ジュウシチニチ"),
-        19 => Some("ジュウクニチ"),
-        20 => Some("ハツカ"),
-        24 => Some("ニジュウヨッカ"),
-        27 => Some("ニジュウシチニチ"),
-        29 => Some("ニジュウクニチ"),
-        11..=31 => None,
-        _ => return None,
-    };
-    if let Some(s) = special {
-        return Some(String::from(s));
-    }
-    let mut out = read_integer(day);
-    out.push_str("ニチ");
-    Some(out)
-}
-
-/// Reads an hour `0..=24` with `時`, including `4時=ヨジ`, `7時=シチジ`, `9時=クジ`.
-#[optimize(size)]
-pub fn read_hour(hour: u64) -> Option<String> {
-    let special = match hour {
-        0 => Some("レイジ"),
-        4 => Some("ヨジ"),
-        7 => Some("シチジ"),
-        9 => Some("クジ"),
-        14 => Some("ジュウヨジ"),
-        17 => Some("ジュウシチジ"),
-        19 => Some("ジュウクジ"),
-        24 => Some("ニジュウヨジ"),
-        1..=23 => None,
-        _ => return None,
-    };
-    if let Some(s) = special {
-        return Some(String::from(s));
-    }
-    let mut out = read_integer(hour);
-    out.push('ジ');
-    Some(out)
-}
-
-/// Reads a minute `0..=59` with `分`, including exact gemination/handakuon rules.
-#[optimize(size)]
-pub fn read_minute(minute: u64) -> Option<String> {
-    if minute > 59 {
-        return None;
-    }
-    if minute == 0 {
-        return Some(String::from("ゼロフン"));
-    }
-
-    let tens = minute / 10;
-    let ones = minute % 10;
-    let mut out = String::new();
-
-    if ones == 0 {
-        if tens > 1 {
-            out.push_str(DIGITS[tens as usize]);
-        }
-        out.push_str("ジュップン");
-        return Some(out);
-    }
-
-    if tens == 1 {
-        out.push_str("ジュウ");
-    } else if tens > 1 {
-        out.push_str(DIGITS[tens as usize]);
-        out.push_str("ジュウ");
-    }
-
-    let ones_str = match ones {
-        1 => "イップン",
-        2 => "ニフン",
-        3 => "サンプン",
-        4 => "ヨンプン",
-        5 => "ゴフン",
-        6 => "ロップン",
-        7 => "ナナフン",
-        8 => "ハップン",
-        9 => "キュウフン",
-        _ => unreachable!(),
-    };
-    out.push_str(ones_str);
-    Some(out)
-}
-
-/// Reads a Japanese yen amount with `円` (`4円` -> `ヨエン`, `300円` -> `サンビャクエン`).
-#[optimize(size)]
-pub fn read_yen(amount: u64) -> String {
-    let mut base = read_integer(amount);
-    if amount % 10 == 4 && base.ends_with("ヨン") {
-        base.truncate(base.len() - "ヨン".len());
-        base.push('ヨ');
-    }
-    base.push_str("エン");
-    base
-}
-
-/// Reads a percentage value (`"50"` -> `"ゴジュウパーセント"`, `"3.5"` -> `"サンテンゴパーセント"`).
-#[optimize(size)]
-pub fn read_percent(num_str: &str) -> Option<String> {
-    let mut out = read_decimal(num_str)?;
-    out.push_str("パーセント");
-    Some(out)
-}
-
-#[optimize(size)]
-fn parse_uint_with_commas(s: &str) -> Option<u64> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut val: u64 = 0;
-    let mut saw_digit = false;
-    for b in s.bytes() {
-        if b == b',' {
+            rest = &rest[c.len_utf8()..];
             continue;
         }
-        if !b.is_ascii_digit() {
-            return None;
+        let (whole, after) = take_digits(rest);
+        rest = after;
+        if let Some((minutes, after)) = rest.strip_prefix(':').map(take_digits)
+            && minutes.len() == 2
+            && whole.len() <= 2
+        {
+            push_number(&whole, &mut out);
+            out.push('時');
+            if minutes != "00" {
+                push_number(minutes.trim_start_matches('0'), &mut out);
+                out.push('分');
+            }
+            rest = after;
+            continue;
         }
-        saw_digit = true;
-        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    saw_digit.then_some(val)
-}
-
-/// Scans a numeric token starting at `s[0]` (digits with optional valid `,ddd` thousands groups
-/// and optional `.digits` decimal part). Returns `(byte_len, has_decimal)`.
-#[optimize(size)]
-fn scan_number_token(s: &str) -> Option<(usize, bool)> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
-        return None;
-    }
-
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-
-    // Consume `,ddd` thousands separators only when followed by exactly 3 digits.
-    while i + 4 <= bytes.len()
-        && bytes[i] == b','
-        && bytes[i + 1].is_ascii_digit()
-        && bytes[i + 2].is_ascii_digit()
-        && bytes[i + 3].is_ascii_digit()
-        && (i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit())
-    {
-        i += 4;
-    }
-
-    let mut has_decimal = false;
-    if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-        has_decimal = true;
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
+        let mut number = whole;
+        while let Some((group, after)) = rest.strip_prefix(',').map(take_digits)
+            && group.len() == 3
+        {
+            number.push_str(&group);
+            rest = after;
+        }
+        push_number(&number, &mut out);
+        if let Some((decimals, after)) = rest.strip_prefix('.').map(take_digits)
+            && !decimals.is_empty()
+        {
+            out.push('点');
+            decimals.chars().for_each(|c| out.push(kanji_digit(c)));
+            rest = after;
+        }
+        for (unit, name) in UNITS {
+            if let Some(after) = rest.strip_prefix(unit)
+                && !after.starts_with(|c: char| c.is_ascii_alphabetic())
+            {
+                out.push_str(name);
+                rest = after;
+                break;
+            }
         }
     }
-
-    Some((i, has_decimal))
-}
-
-/// Parses an ASCII unsigned integer followed immediately by `unit`.
-#[optimize(size)]
-fn parse_uint_with_unit<'a>(s: &'a str, unit: &str) -> Option<(u64, &'a str)> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == 0 {
-        return None;
-    }
-    let rest = s[i..].strip_prefix(unit)?;
-    let val = s[..i].parse::<u64>().ok()?;
-    Some((val, rest))
-}
-
-/// Applies text normalization followed by deterministic rule-based expansion for
-/// dates (`YYYY年M月D日`), times (`H時M分`), percentages (`%`/`％`), yen (`円`),
-/// decimals, and integers.
-#[optimize(size)]
-pub fn expand_rules(input: &str) -> String {
-    let normalized = normalize_text(input);
-    let mut out = String::with_capacity(normalized.len() * 2);
-    let mut rest = normalized.as_str();
-
-    while !rest.is_empty() {
-        let first = rest.as_bytes()[0];
-        let is_neg_num = first == b'-'
-            && rest.len() > 1
-            && rest.as_bytes()[1].is_ascii_digit()
-            && (out.is_empty()
-                || out.ends_with(|c: char| c.is_whitespace() || "、。,.(（[「『:".contains(c)));
-
-        if first.is_ascii_digit() {
-            // Try full/partial date: YYYY年[M月[D日]]
-            if let Some((year, after_year)) = parse_uint_with_unit(rest, "年") {
-                out.push_str(&read_year(year));
-                rest = after_year;
-                if let Some((month, after_month)) = parse_uint_with_unit(rest, "月")
-                    && let Some(m_str) = read_month(month)
-                {
-                    out.push_str(&m_str);
-                    rest = after_month;
-                    if let Some((day, after_day)) = parse_uint_with_unit(rest, "日")
-                        && let Some(d_str) = read_day(day)
-                    {
-                        out.push_str(&d_str);
-                        rest = after_day;
-                    }
-                }
-                continue;
-            }
-
-            // Try M月[D日]
-            if let Some((month, after_month)) = parse_uint_with_unit(rest, "月")
-                && let Some(m_str) = read_month(month)
-            {
-                out.push_str(&m_str);
-                rest = after_month;
-                if let Some((day, after_day)) = parse_uint_with_unit(rest, "日")
-                    && let Some(d_str) = read_day(day)
-                {
-                    out.push_str(&d_str);
-                    rest = after_day;
-                }
-                continue;
-            }
-
-            // Try standalone D日
-            if let Some((day, after_day)) = parse_uint_with_unit(rest, "日")
-                && let Some(d_str) = read_day(day)
-            {
-                out.push_str(&d_str);
-                rest = after_day;
-                continue;
-            }
-
-            // Try H時[半 | M分]
-            if let Some((hour, after_hour)) = parse_uint_with_unit(rest, "時")
-                && let Some(h_str) = read_hour(hour)
-            {
-                out.push_str(&h_str);
-                rest = after_hour;
-                if let Some(after_han) = rest.strip_prefix("半") {
-                    out.push_str("ハン");
-                    rest = after_han;
-                } else if let Some((minute, after_min)) = parse_uint_with_unit(rest, "分")
-                    && let Some(min_str) = read_minute(minute)
-                {
-                    out.push_str(&min_str);
-                    rest = after_min;
-                }
-                continue;
-            }
-
-            // Try standalone M分
-            if let Some((minute, after_min)) = parse_uint_with_unit(rest, "分")
-                && let Some(min_str) = read_minute(minute)
-            {
-                out.push_str(&min_str);
-                rest = after_min;
-                continue;
-            }
-
-            // Try general number with optional %, 円, or bare integer/decimal
-            if let Some((num_len, has_decimal)) = scan_number_token(rest) {
-                let num_tok = &rest[..num_len];
-                let after_num = &rest[num_len..];
-
-                if let Some(after_pct) = after_num.strip_prefix('%')
-                    && let Some(reading) = read_percent(num_tok)
-                {
-                    out.push_str(&reading);
-                    rest = after_pct;
-                    continue;
-                }
-
-                if !has_decimal
-                    && let Some(after_yen) = after_num.strip_prefix("円")
-                    && let Some(amount) = parse_uint_with_commas(num_tok)
-                {
-                    out.push_str(&read_yen(amount));
-                    rest = after_yen;
-                    continue;
-                }
-
-                if let Some(reading) = read_decimal(num_tok) {
-                    out.push_str(&reading);
-                    rest = after_num;
-                    continue;
-                }
-            }
-        } else if is_neg_num && let Some((num_len, _)) = scan_number_token(&rest[1..]) {
-            let full_tok = &rest[..1 + num_len];
-            let after_num = &rest[1 + num_len..];
-            if let Some(after_pct) = after_num.strip_prefix('%')
-                && let Some(reading) = read_percent(full_tok)
-            {
-                out.push_str(&reading);
-                rest = after_pct;
-                continue;
-            }
-            if let Some(reading) = read_decimal(full_tok) {
-                out.push_str(&reading);
-                rest = after_num;
-                continue;
-            }
-        }
-
-        let ch = rest.chars().next().unwrap();
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
-
     out
+}
+
+fn take_digits(text: &str) -> (String, &str) {
+    let end = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    (String::from(&text[..end]), &text[end..])
+}
+
+fn kanji_digit(c: char) -> char {
+    const DIGITS: [char; 10] = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    DIGITS[c.to_digit(10).unwrap_or(0) as usize]
+}
+
+/// Appends an ASCII number as kanji numerals.
+#[optimize(size)]
+fn push_number(digits: &str, out: &mut String) {
+    let value = digits.parse::<u64>().ok().filter(|&v| v <= MAX_PLACES);
+    let leading_zero = digits.len() > 1 && digits.starts_with('0');
+    let Some(value) = value.filter(|&v| v > 0 && !leading_zero) else {
+        digits.chars().for_each(|c| out.push(kanji_digit(c)));
+        return;
+    };
+    for (scale, name) in [(1_000_000_000_000, "兆"), (100_000_000, "億"), (10_000, "万"), (1, "")]
+    {
+        let group = value / scale % 10_000;
+        for (place, name) in [(1000, "千"), (100, "百"), (10, "十"), (1, "")] {
+            let digit = (group / place % 10) as u8;
+            // The digit 1 is silent before 十, 百 and 千, but not in 一千万.
+            let silent = place > 1 && !(place == 1000 && scale > 1);
+            if digit > 1 || (digit == 1 && !silent) {
+                out.push(kanji_digit(char::from(b'0' + digit)));
+            }
+            if digit > 0 {
+                out.push_str(name);
+            }
+        }
+        if group > 0 {
+            out.push_str(name);
+        }
+    }
 }
 
 /// Splits text into streaming-friendly clauses:
@@ -641,74 +272,28 @@ mod tests {
     }
 
     #[test]
-    fn integer_and_decimal_readings() {
-        assert_eq!(read_integer(0), "ゼロ");
-        assert_eq!(read_integer(1), "イチ");
-        assert_eq!(read_integer(10), "ジュウ");
-        assert_eq!(read_integer(100), "ヒャク");
-        assert_eq!(read_integer(300), "サンビャク");
-        assert_eq!(read_integer(600), "ロッピャク");
-        assert_eq!(read_integer(800), "ハッピャク");
-        assert_eq!(read_integer(1000), "セン");
-        assert_eq!(read_integer(3000), "サンゼン");
-        assert_eq!(read_integer(8000), "ハッセン");
-        assert_eq!(read_integer(10_000), "イチマン");
-        assert_eq!(read_integer(10_000_000), "イッセンマン");
-        assert_eq!(read_integer(100_000_000), "イチオク");
-        assert_eq!(
-            read_integer(999_999_999_999),
-            "キュウセンキュウヒャクキュウジュウキュウオクキュウセンキュウヒャクキュウジュウキュウマンキュウセンキュウヒャクキュウジュウキュウ"
-        );
-
-        assert_eq!(read_decimal("3.14").as_deref(), Some("サンテンイチヨン"));
-        assert_eq!(read_decimal("-0.05").as_deref(), Some("マイナスゼロテンゼロゴ"));
-    }
-
-    #[test]
-    fn date_and_time_readings() {
-        assert_eq!(expand_rules("2026年4月1日"), "ニセンニジュウロクネンシガツツイタチ");
-        assert_eq!(expand_rules("2024年7月14日"), "ニセンニジュウヨネンシチガツジュウヨッカ");
-        assert_eq!(expand_rules("9月20日"), "クガツハツカ");
-        assert_eq!(expand_rules("12月24日"), "ジュウニガツニジュウヨッカ");
-
-        let expected_days = [
-            (1, "ツイタチ"),
-            (2, "フツカ"),
-            (3, "ミッカ"),
-            (4, "ヨッカ"),
-            (5, "イツカ"),
-            (6, "ムイカ"),
-            (7, "ナノカ"),
-            (8, "ヨウカ"),
-            (9, "ココノカ"),
-            (10, "トオカ"),
-            (14, "ジュウヨッカ"),
-            (20, "ハツカ"),
-            (24, "ニジュウヨッカ"),
-        ];
-        for (d, exp) in expected_days {
-            assert_eq!(read_day(d).as_deref(), Some(exp));
+    fn numbers_are_written_out() {
+        for (text, expected) in [
+            ("0", "〇"),
+            ("10", "十"),
+            ("1000", "千"),
+            ("2026年4月1日", "二千二十六年四月一日"),
+            ("10000000", "一千万"),
+            ("100000000", "一億"),
+            ("合計1,300円", "合計千三百円"),
+            // A list of numbers is not a number with a thousands separator.
+            ("1,2", "一,二"),
+            ("3.14", "三点一四"),
+            ("-0.05", "マイナス〇点〇五"),
+            ("10-20", "十-二十"),
+            ("10:30に", "十時三十分に"),
+            ("9:00", "九時"),
+            ("5%増", "五パーセント増"),
+            ("3kg", "三キログラム"),
+            ("090", "〇九〇"),
+        ] {
+            assert_eq!(write_out_numbers(text), expected);
         }
-
-        assert_eq!(expand_rules("4時1分"), "ヨジイップン");
-        assert_eq!(expand_rules("7時3分"), "シチジサンプン");
-        assert_eq!(expand_rules("9時4分"), "クジヨンプン");
-        assert_eq!(expand_rules("12時6分"), "ジュウニジロップン");
-        assert_eq!(expand_rules("15時8分"), "ジュウゴジハップン");
-        assert_eq!(expand_rules("20時10分"), "ニジュウジジュップン");
-        assert_eq!(expand_rules("3時半"), "サンジハン");
-    }
-
-    #[test]
-    fn percent_and_yen_rules() {
-        assert_eq!(expand_rules("消費税は１０％です。"), "消費税はジュウパーセントです。");
-        assert_eq!(expand_rules("成長率3.5%"), "成長率サンテンゴパーセント");
-        assert_eq!(expand_rules("合計1,300円"), "合計センサンビャクエン");
-        assert_eq!(expand_rules("4円"), "ヨエン");
-        // Comma-separated list of numbers should not merge into a thousands group.
-        assert_eq!(expand_rules("1,2"), "イチ,ニ");
-        assert_eq!(expand_rules("0時0分"), "レイジゼロフン");
-        assert_eq!(expand_rules("24時59分"), "ニジュウヨジゴジュウキュウフン");
     }
 
     #[test]

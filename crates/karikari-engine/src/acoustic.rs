@@ -46,6 +46,10 @@ pub struct AcousticConfig {
     pub hidden_dim: usize,
     pub kernel_size: usize,
     pub num_loops: usize,
+    /// Sets of `DWConv + RmsNorm + FFN` weights. Loop `i` uses set `i % num_blocks`.
+    pub num_blocks: usize,
+    /// Whether every second loop's `RgLru` runs from the last frame to the first.
+    pub bidirectional: bool,
     pub acoustic_dim: usize,
     pub head_quant: QuantKind,
 }
@@ -66,6 +70,31 @@ pub(crate) struct FilmWeights {
     pub beta: Vec<f32>,
 }
 
+/// One set of `DWConv + RmsNorm + Ternary5 FFN` weights.
+#[derive(Debug, Clone)]
+pub(crate) struct BlockWeights {
+    pub dw_weight: Vec<f32>,
+    pub dw_bias: Vec<f32>,
+    pub norm_gamma: Vec<f32>,
+    pub expand_packed: Vec<u8>,
+    pub expand_scale: f32,
+    pub project_packed: Vec<u8>,
+    pub project_scale: f32,
+}
+
+/// The loops of a model, which [`Trunk::run`] applies to `[T, C]` hidden states.
+#[derive(Debug, Clone)]
+pub(crate) struct Trunk {
+    pub channels: usize,
+    pub hidden_dim: usize,
+    pub kernel_size: usize,
+    pub bidirectional: bool,
+    pub blocks: Vec<BlockWeights>,
+    pub rglrus: Vec<RgLruWeights>,
+    pub films: Vec<FilmWeights>,
+    pub out_norm_gamma: Vec<f32>,
+}
+
 #[derive(Debug, Clone)]
 enum OutputHead {
     F16 { weight: Vec<f32>, bias: Vec<f32> },
@@ -76,21 +105,12 @@ enum OutputHead {
 #[derive(Debug, Clone)]
 pub struct AcousticModel {
     pub config: AcousticConfig,
-    pw_expand_packed: Vec<u8>,
-    pw_expand_scale: f32,
-    pw_project_packed: Vec<u8>,
-    pw_project_scale: f32,
+    trunk: Trunk,
     tok_emb: Vec<f32>,
     stress_emb: Vec<f32>,
     voice_emb: Vec<f32>,
     frame_pos_weight: Vec<f32>,
     frame_pos_bias: Vec<f32>,
-    dw_weight: Vec<f32>,
-    dw_bias: Vec<f32>,
-    rglrus: Vec<RgLruWeights>,
-    norm_gamma: Vec<f32>,
-    films: Vec<FilmWeights>,
-    out_norm_gamma: Vec<f32>,
     head: OutputHead,
 }
 
@@ -193,10 +213,12 @@ pub(crate) fn rglru_forward(
     w: &RgLruWeights,
     seq_len: usize,
     channels: usize,
+    reversed: bool,
     state: &mut [f32],
     out: &mut [f32],
 ) {
-    for t in 0..seq_len {
+    for i in 0..seq_len {
+        let t = if reversed { seq_len - 1 - i } else { i };
         let x_t = &x[t * channels..(t + 1) * channels];
         let y_t = &mut out[t * channels..(t + 1) * channels];
         for c in 0..channels {
@@ -224,63 +246,124 @@ pub(crate) fn rmsnorm_frame(x: &[f32], gamma: &[f32], out: &mut [f32]) {
     }
 }
 
-/// Runs the shared looped `DWConv + RgLru + RmsNorm + Ternary5 FFN + FiLM` trunk over `cur`.
-#[allow(clippy::too_many_arguments)]
-#[optimize(speed)]
-pub(crate) fn run_hybrid_trunk(
-    cur: &mut [f32],
-    seq_len: usize,
-    c: usize,
-    h: usize,
-    kernel_size: usize,
-    num_loops: usize,
-    dw_weight: &[f32],
-    dw_bias: &[f32],
-    rglrus: &[RgLruWeights],
-    norm_gamma: &[f32],
-    pw_expand_packed: &[u8],
-    pw_expand_scale: f32,
-    pw_project_packed: &[u8],
-    pw_project_scale: f32,
-    films: &[FilmWeights],
-    out_norm_gamma: &[f32],
-    out_normed: &mut [f32],
-) {
-    let total_c = seq_len * c;
-    let mut dw_out = vec![0.0f32; total_c];
-    let mut rg_out = vec![0.0f32; total_c];
-    let mut rg_state = vec![0.0f32; c];
-    let mut normed = vec![0.0f32; c];
-    let mut hidden = vec![0.0f32; h];
-    let mut proj = vec![0.0f32; c];
-
-    for step in 0..num_loops {
-        depthwise_conv1d_forward(cur, dw_weight, dw_bias, seq_len, c, kernel_size, &mut dw_out);
-        rg_state.fill(0.0);
-        rglru_forward(&dw_out, &rglrus[step], seq_len, c, &mut rg_state, &mut rg_out);
-        let film = &films[step];
-
-        for t in 0..seq_len {
-            let base = t * c;
-            for ch in 0..c {
-                dw_out[base + ch] += rg_out[base + ch];
-            }
-            rmsnorm_frame(&dw_out[base..base + c], norm_gamma, &mut normed);
-            ternary5_matvec(pw_expand_packed, pw_expand_scale, h, c, &normed, &mut hidden);
-            for v in &mut hidden {
-                *v *= sigmoidf(*v);
-            }
-            ternary5_matvec(pw_project_packed, pw_project_scale, c, h, &hidden, &mut proj);
-            let dst = &mut cur[base..base + c];
-            for ch in 0..c {
-                dst[ch] += (1.0 + film.gamma[ch]) * proj[ch] + film.beta[ch];
-            }
+impl Trunk {
+    /// Reads the weights in the order that `karikari-train` writes them. The embeddings and other
+    /// input weights sit between the FFN matrices and the rest, so `inputs` reads those.
+    #[optimize(size)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn read<T>(
+        bytes: &[u8],
+        cursor: &mut usize,
+        channels: usize,
+        hidden_dim: usize,
+        kernel_size: usize,
+        num_loops: usize,
+        num_blocks: usize,
+        bidirectional: bool,
+        inputs: impl FnOnce(&mut usize) -> Option<T>,
+    ) -> Option<(Self, T)> {
+        let (c, h) = (channels, hidden_dim);
+        let expand_bytes = h.checked_mul(ternary5_byte_len(c))?;
+        let project_bytes = c.checked_mul(ternary5_byte_len(h))?;
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for _ in 0..num_blocks {
+            blocks.push(BlockWeights {
+                expand_packed: read_bytes(bytes, cursor, expand_bytes)?.to_vec(),
+                expand_scale: read_f32_le(bytes, cursor)?,
+                project_packed: read_bytes(bytes, cursor, project_bytes)?.to_vec(),
+                project_scale: read_f32_le(bytes, cursor)?,
+                dw_weight: Vec::new(),
+                dw_bias: Vec::new(),
+                norm_gamma: Vec::new(),
+            });
         }
+        let inputs = inputs(cursor)?;
+        for block in &mut blocks {
+            block.dw_weight = read_f16_vec(bytes, cursor, kernel_size * c)?;
+            block.dw_bias = read_f16_vec(bytes, cursor, c)?;
+        }
+        let mut rglrus = Vec::with_capacity(num_loops);
+        for _ in 0..num_loops {
+            rglrus.push(read_rglru(bytes, cursor, c)?);
+        }
+        for block in &mut blocks {
+            block.norm_gamma = read_f16_vec(bytes, cursor, c)?;
+        }
+        let mut films = Vec::with_capacity(num_loops);
+        for _ in 0..num_loops {
+            let gamma = read_f16_vec(bytes, cursor, c)?;
+            films.push(FilmWeights { gamma, beta: read_f16_vec(bytes, cursor, c)? });
+        }
+        let out_norm_gamma = read_f16_vec(bytes, cursor, c)?;
+        let trunk = Self {
+            channels,
+            hidden_dim,
+            kernel_size,
+            bidirectional,
+            blocks,
+            rglrus,
+            films,
+            out_norm_gamma,
+        };
+        Some((trunk, inputs))
     }
 
-    for t in 0..seq_len {
-        let base = t * c;
-        rmsnorm_frame(&cur[base..base + c], out_norm_gamma, &mut out_normed[base..base + c]);
+    /// Runs every loop over `cur`, and returns it normalized for the output head.
+    #[optimize(speed)]
+    pub fn run(&self, mut cur: Vec<f32>, seq_len: usize) -> Vec<f32> {
+        let (c, h) = (self.channels, self.hidden_dim);
+        let mut mixed = vec![0.0f32; seq_len * c];
+        let mut recurrent = vec![0.0f32; seq_len * c];
+        let mut state = vec![0.0f32; c];
+        let mut normed = vec![0.0f32; c];
+        let mut hidden = vec![0.0f32; h];
+        let mut proj = vec![0.0f32; c];
+
+        for (step, (rglru, film)) in self.rglrus.iter().zip(&self.films).enumerate() {
+            let block = &self.blocks[step % self.blocks.len()];
+            let (weight, bias) = (&block.dw_weight, &block.dw_bias);
+            depthwise_conv1d_forward(&cur, weight, bias, seq_len, c, self.kernel_size, &mut mixed);
+            state.fill(0.0);
+            let reversed = self.bidirectional && step % 2 == 1;
+            rglru_forward(&mixed, rglru, seq_len, c, reversed, &mut state, &mut recurrent);
+
+            for t in 0..seq_len {
+                let row = t * c..(t + 1) * c;
+                for (m, r) in mixed[row.clone()].iter_mut().zip(&recurrent[row.clone()]) {
+                    *m += r;
+                }
+                rmsnorm_frame(&mixed[row.clone()], &block.norm_gamma, &mut normed);
+                ternary5_matvec(
+                    &block.expand_packed,
+                    block.expand_scale,
+                    h,
+                    c,
+                    &normed,
+                    &mut hidden,
+                );
+                for v in &mut hidden {
+                    *v *= sigmoidf(*v);
+                }
+                ternary5_matvec(
+                    &block.project_packed,
+                    block.project_scale,
+                    c,
+                    h,
+                    &hidden,
+                    &mut proj,
+                );
+                let dst = &mut cur[row];
+                for ch in 0..c {
+                    dst[ch] += (1.0 + film.gamma[ch]) * proj[ch] + film.beta[ch];
+                }
+            }
+        }
+
+        for t in 0..seq_len {
+            let row = t * c..(t + 1) * c;
+            rmsnorm_frame(&cur[row.clone()], &self.out_norm_gamma, &mut mixed[row]);
+        }
+        mixed
     }
 }
 
@@ -305,9 +388,15 @@ impl AcousticModel {
         let num_loops = read_u16_le(bytes, &mut cursor).ok_or(AcousticError::TooShort)? as usize;
         let acoustic_dim = read_u16_le(bytes, &mut cursor).ok_or(AcousticError::TooShort)? as usize;
         let raw_head_quant = bytes[cursor];
-        cursor += 1;
-        // Skip 5 reserved bytes.
-        cursor += 5;
+        // Zero in files from before there could be more than one.
+        let num_blocks = (bytes[cursor + 1] as usize).max(1);
+        let bidirectional = match bytes[cursor + 2] {
+            0 => false,
+            1 => true,
+            _ => return Err(AcousticError::InvalidConfig),
+        };
+        // The last 3 bytes are reserved.
+        cursor += 6;
 
         if vocab_size == 0
             || stress_size == 0
@@ -317,6 +406,7 @@ impl AcousticModel {
             || kernel_size == 0
             || kernel_size % 2 == 0
             || num_loops == 0
+            || num_blocks > num_loops
             || acoustic_dim == 0
         {
             return Err(AcousticError::InvalidConfig);
@@ -328,60 +418,27 @@ impl AcousticModel {
             _ => return Err(AcousticError::UnsupportedHeadQuant(raw_head_quant)),
         };
 
-        let exp_bytes = hidden_dim
-            .checked_mul(ternary5_byte_len(channels))
-            .ok_or(AcousticError::InvalidConfig)?;
-        let pw_expand_packed = read_bytes(bytes, &mut cursor, exp_bytes)
-            .ok_or(AcousticError::TruncatedPayload)?
-            .to_vec();
-        let pw_expand_scale =
-            read_f32_le(bytes, &mut cursor).ok_or(AcousticError::TruncatedPayload)?;
-
-        let proj_bytes = channels
-            .checked_mul(ternary5_byte_len(hidden_dim))
-            .ok_or(AcousticError::InvalidConfig)?;
-        let pw_project_packed = read_bytes(bytes, &mut cursor, proj_bytes)
-            .ok_or(AcousticError::TruncatedPayload)?
-            .to_vec();
-        let pw_project_scale =
-            read_f32_le(bytes, &mut cursor).ok_or(AcousticError::TruncatedPayload)?;
-
-        let tok_emb = read_f16_vec(bytes, &mut cursor, vocab_size * channels)
+        let (trunk, (tok_emb, stress_emb, voice_emb, frame_pos_weight, frame_pos_bias)) =
+            Trunk::read(
+                bytes,
+                &mut cursor,
+                channels,
+                hidden_dim,
+                kernel_size,
+                num_loops,
+                num_blocks,
+                bidirectional,
+                |cursor| {
+                    Some((
+                        read_f16_vec(bytes, cursor, vocab_size * channels)?,
+                        read_f16_vec(bytes, cursor, stress_size * channels)?,
+                        read_f16_vec(bytes, cursor, num_voices * channels)?,
+                        read_f16_vec(bytes, cursor, channels * 3)?,
+                        read_f16_vec(bytes, cursor, channels)?,
+                    ))
+                },
+            )
             .ok_or(AcousticError::TruncatedPayload)?;
-        let stress_emb = read_f16_vec(bytes, &mut cursor, stress_size * channels)
-            .ok_or(AcousticError::TruncatedPayload)?;
-        let voice_emb = read_f16_vec(bytes, &mut cursor, num_voices * channels)
-            .ok_or(AcousticError::TruncatedPayload)?;
-        let frame_pos_weight = read_f16_vec(bytes, &mut cursor, channels * 3)
-            .ok_or(AcousticError::TruncatedPayload)?;
-        let frame_pos_bias =
-            read_f16_vec(bytes, &mut cursor, channels).ok_or(AcousticError::TruncatedPayload)?;
-        let dw_weight = read_f16_vec(bytes, &mut cursor, kernel_size * channels)
-            .ok_or(AcousticError::TruncatedPayload)?;
-        let dw_bias =
-            read_f16_vec(bytes, &mut cursor, channels).ok_or(AcousticError::TruncatedPayload)?;
-
-        let mut rglrus = Vec::with_capacity(num_loops);
-        for _ in 0..num_loops {
-            rglrus.push(
-                read_rglru(bytes, &mut cursor, channels).ok_or(AcousticError::TruncatedPayload)?,
-            );
-        }
-
-        let norm_gamma =
-            read_f16_vec(bytes, &mut cursor, channels).ok_or(AcousticError::TruncatedPayload)?;
-
-        let mut films = Vec::with_capacity(num_loops);
-        for _ in 0..num_loops {
-            let gamma = read_f16_vec(bytes, &mut cursor, channels)
-                .ok_or(AcousticError::TruncatedPayload)?;
-            let beta = read_f16_vec(bytes, &mut cursor, channels)
-                .ok_or(AcousticError::TruncatedPayload)?;
-            films.push(FilmWeights { gamma, beta });
-        }
-
-        let out_norm_gamma =
-            read_f16_vec(bytes, &mut cursor, channels).ok_or(AcousticError::TruncatedPayload)?;
 
         let head = match head_quant {
             QuantKind::F16 => {
@@ -413,24 +470,17 @@ impl AcousticModel {
                 hidden_dim,
                 kernel_size,
                 num_loops,
+                num_blocks,
+                bidirectional,
                 acoustic_dim,
                 head_quant,
             },
-            pw_expand_packed,
-            pw_expand_scale,
-            pw_project_packed,
-            pw_project_scale,
+            trunk,
             tok_emb,
             stress_emb,
             voice_emb,
             frame_pos_weight,
             frame_pos_bias,
-            dw_weight,
-            dw_bias,
-            rglrus,
-            norm_gamma,
-            films,
-            out_norm_gamma,
             head,
         })
     }
@@ -459,7 +509,6 @@ impl AcousticModel {
         }
 
         let c = self.config.channels;
-        let h = self.config.hidden_dim;
         let out_dim = self.config.acoustic_dim;
         let voice_vec = &self.voice_emb[voice_id * c..(voice_id + 1) * c];
 
@@ -483,26 +532,7 @@ impl AcousticModel {
             }
         }
 
-        let mut normed_out = vec![0.0f32; num_frames * c];
-        run_hybrid_trunk(
-            &mut cur,
-            num_frames,
-            c,
-            h,
-            self.config.kernel_size,
-            self.config.num_loops,
-            &self.dw_weight,
-            &self.dw_bias,
-            &self.rglrus,
-            &self.norm_gamma,
-            &self.pw_expand_packed,
-            self.pw_expand_scale,
-            &self.pw_project_packed,
-            self.pw_project_scale,
-            &self.films,
-            &self.out_norm_gamma,
-            &mut normed_out,
-        );
+        let normed_out = self.trunk.run(cur, num_frames);
 
         let mut out = vec![0.0f32; num_frames * out_dim];
         match &self.head {
