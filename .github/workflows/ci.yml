@@ -10,7 +10,7 @@ env:
 
 jobs:
   rust:
-    name: Rust (fmt, clippy, test, wasm32)
+    name: Rust (fmt, clippy, nextest, deny, wasm32)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,14 +20,23 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-nextest and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-deny
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check licenses, advisories, and bans (cargo-deny)
+        run: cargo deny check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run tests
-        run: cargo test --workspace
-      - name: Check wasm32-unknown-unknown build
-        run: cargo check -p karikari-core -p karikari-engine --target wasm32-unknown-unknown
+      - name: Run tests (cargo-nextest)
+        run: cargo nextest run --workspace
+      - name: Build wasm32-unknown-unknown (wasm-release) and check size
+        run: |
+          cargo check -p karikari-core -p karikari-engine --target wasm32-unknown-unknown
+          cargo build -p karikari-wasm --target wasm32-unknown-unknown --profile wasm-release
+          ls -lh target/wasm32-unknown-unknown/wasm-release/karikari_wasm.wasm
       - name: Validate relay scripts
         run: |
           sh -n tools/relay/leg.sh

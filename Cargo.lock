@@ -27,4 +27,12 @@ name = "karikari-train"
 version = "0.2.0-alpha.0"
 dependencies = [
  "karikari-core",
+ "karikari-engine",
+]
+
+[[package]]
+name = "karikari-wasm"
+version = "0.2.0-alpha.0"
+dependencies = [
+ "karikari-engine",
 ]

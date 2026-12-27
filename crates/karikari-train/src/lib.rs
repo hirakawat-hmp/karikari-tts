@@ -4,6 +4,8 @@
 
 pub mod ablation;
 pub mod conv;
+pub mod duration;
+pub mod export;
 pub mod layers;
 pub mod loss;
 pub mod optim;

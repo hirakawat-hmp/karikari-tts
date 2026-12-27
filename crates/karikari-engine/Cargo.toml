@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Zero-dependency Rust/WASM TTS inference engine for karikari-tts"
 
 [dependencies]
-karikari-core = { path = "../karikari-core" }
+karikari-core.workspace = true
 
 [lints]
 workspace = true

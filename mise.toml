@@ -1,8 +1,9 @@
 [tools]
 rust = "1.101.0"
+cargo-nextest = "latest"
+cargo-deny = "latest"
 
-# Blood is optional and only used during local blood-rust-relay prototyping legs.
-# Never add Blood as a build or runtime dependency of the main Rust workspace.
-# To install Blood via mise for relay work:
+# Optional tools for local cross-compilation, releases, and blood-rust-relay prototyping:
+#   mise install cargo-zigbuild zig cargo-dist
 #   mise install github:anomalyco/blood@0.0.23
-#   mise exec github:anomalyco/blood@0.0.23 -- blood --version
+# Never add Blood as a build or runtime dependency of the main Rust workspace.

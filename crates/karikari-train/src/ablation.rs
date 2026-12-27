@@ -282,6 +282,12 @@ pub struct StudentAcousticModel {
     cached_out_norm: Vec<f32>,
 }
 
+/// Packed `(bytes, scale)` for one 1.58-bit `Ternary5` matrix.
+pub(crate) type Ternary5Export = (Vec<u8>, f32);
+
+/// Exports `(pw_expand, pw_project)` packed `Ternary5` tensors.
+pub(crate) type PointwiseTernary5Pair = (Ternary5Export, Ternary5Export);
+
 impl StudentAcousticModel {
     #[optimize(size)]
     pub fn new(config: StudentConfig) -> Self {
@@ -387,6 +393,17 @@ impl StudentAcousticModel {
 
     pub fn param_count(&self) -> usize {
         self.size_breakdown().total_params
+    }
+
+    /// Exports `(packed_bytes, scale)` for the 1.58-bit `pw_expand` and `pw_project` layers.
+    #[optimize(size)]
+    pub(crate) fn export_pointwise_ternary5(&self) -> Option<PointwiseTernary5Pair> {
+        match (&self.pw_expand, &self.pw_project) {
+            (PointwiseLayer::Bit158(exp), PointwiseLayer::Bit158(proj)) => {
+                Some((exp.export_ternary5(), proj.export_ternary5()))
+            }
+            _ => None,
+        }
     }
 
     #[optimize(size)]

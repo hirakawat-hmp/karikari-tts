@@ -1,0 +1,17 @@
+[package]
+name = "karikari-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency WebAssembly C-ABI entrypoint for karikari-tts"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+karikari-engine.workspace = true
+
+[lints]
+workspace = true
