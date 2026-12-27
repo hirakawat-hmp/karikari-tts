@@ -14,7 +14,7 @@ use karikari_core::g2p::katakana_phrases_to_chibi_input;
 
 use crate::acoustic::{AcousticError, AcousticModel};
 use crate::duration::{DurationError, DurationModel, expand_frames};
-use crate::g2p::{DictError, DictView, text_to_chibi_input};
+use crate::g2p::{DictError, Dictionary, text_to_chibi_input};
 use crate::vocoder::Vocoder;
 use crate::wav::encode_pcm16;
 
@@ -65,7 +65,7 @@ pub struct TtsEngine {
     pub acoustic: AcousticModel,
     pub duration: DurationModel,
     vocoder: Vocoder,
-    g2p_dict_bytes: Option<Vec<u8>>,
+    dictionary: Option<Dictionary>,
 }
 
 impl TtsEngine {
@@ -80,22 +80,16 @@ impl TtsEngine {
         let acoustic = AcousticModel::from_bytes(acoustic_bytes)?;
         let duration = DurationModel::from_bytes(duration_bytes)?;
 
-        let g2p_dict_bytes = match view.section(SectionKind::G2pDict) {
-            Some((_, dict_slice)) => {
-                // Validate dictionary eagerly at load time.
-                let _ = DictView::parse(dict_slice)?;
-                Some(dict_slice.to_vec())
-            }
-            None => None,
-        };
+        let dictionary = view
+            .section(SectionKind::G2pDict)
+            .map(|(_, bytes)| Dictionary::parse(bytes))
+            .transpose()?;
 
-        Ok(Self { acoustic, duration, vocoder: Vocoder::new(), g2p_dict_bytes })
+        Ok(Self { acoustic, duration, vocoder: Vocoder::new(), dictionary })
     }
 
-    /// Returns a zero-copy view of the bundled `KKGD` dictionary, if present.
-    #[optimize(size)]
-    pub fn dict_view(&self) -> Option<DictView<'_>> {
-        self.g2p_dict_bytes.as_deref().and_then(|b| DictView::parse(b).ok())
+    pub fn dictionary(&self) -> Option<&Dictionary> {
+        self.dictionary.as_ref()
     }
 
     /// Synthesizes 24 kHz mono PCM (`f32` in `[-1, 1]`) from `ja-l1-1` `(token_ids, stress)`.
@@ -139,7 +133,7 @@ impl TtsEngine {
         self.synthesize_tokens(&token_ids, &stress, voice_id, speed, seed)
     }
 
-    /// Synthesizes 24 kHz mono PCM directly from Japanese text using rules + bundled `KKGD` dict.
+    /// Synthesizes 24 kHz mono PCM directly from Japanese text with the bundled dictionary.
     #[optimize(size)]
     pub fn synthesize_text(
         &self,
@@ -148,8 +142,7 @@ impl TtsEngine {
         speed: f32,
         seed: u64,
     ) -> Result<(Vec<f32>, SynthInfo), TtsError> {
-        let dict = self.dict_view();
-        let (token_ids, stress) = text_to_chibi_input(text, dict.as_ref());
+        let (token_ids, stress) = text_to_chibi_input(text, self.dictionary());
         self.synthesize_tokens(&token_ids, &stress, voice_id, speed, seed)
     }
 

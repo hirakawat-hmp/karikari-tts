@@ -5,7 +5,6 @@ use karikari_core::g2p::{CHIBI_STRESS_SIZE, CHIBI_VOCAB_SIZE, CHIBI_VOICES_DEFAU
 use karikari_core::quant::{f32_to_f16, quantize_i8_per_row};
 use karikari_core::{ACOUSTIC_DIM, QuantKind};
 use karikari_engine::acoustic::ARCH_HYBRID_CONV_RGLRU_BIT158;
-use karikari_engine::g2p::DictBuilder;
 
 use crate::ablation::{ArchKind, StudentAcousticModel};
 use crate::duration::StudentDurationModel;
@@ -17,14 +16,15 @@ pub fn export_acoustic_section(
     model: &StudentAcousticModel,
     head_quant: QuantKind,
 ) -> Result<Vec<u8>, &'static str> {
-    if model.config.arch != ArchKind::HybridConvRgLruBit158 {
-        return Err("only HybridConvRgLruBit158 (ADR-0006) is supported for .kkts export");
-    }
+    let bidirectional = match model.config.arch {
+        ArchKind::HybridConvRgLruBit158 => false,
+        ArchKind::HybridConvBiRgLruBit158 => true,
+        _ => return Err("only the 1.58-bit models with RgLru can be exported to .kkts"),
+    };
     if !matches!(head_quant, QuantKind::F16 | QuantKind::I8) {
         return Err("head_quant must be QuantKind::F16 or QuantKind::I8");
     }
-    let ((exp_packed, exp_scale), (proj_packed, proj_scale)) =
-        model.export_pointwise_ternary5().ok_or("missing Ternary5 pointwise layers")?;
+    let pointwise = model.export_pointwise_ternary5().ok_or("missing Ternary5 pointwise layers")?;
 
     let mut out = Vec::new();
     out.extend_from_slice(&ARCH_HYBRID_CONV_RGLRU_BIT158.to_le_bytes());
@@ -37,12 +37,14 @@ pub fn export_acoustic_section(
     out.extend_from_slice(&(model.config.num_loops as u16).to_le_bytes());
     out.extend_from_slice(&(ACOUSTIC_DIM as u16).to_le_bytes());
     out.push(head_quant as u8);
-    out.extend_from_slice(&[0u8; 5]);
+    out.extend_from_slice(&[model.config.num_blocks as u8, bidirectional as u8, 0, 0, 0]);
 
-    out.extend_from_slice(&exp_packed);
-    out.extend_from_slice(&exp_scale.to_le_bytes());
-    out.extend_from_slice(&proj_packed);
-    out.extend_from_slice(&proj_scale.to_le_bytes());
+    for (expand, project) in pointwise {
+        for (packed, scale) in [expand, project] {
+            out.extend_from_slice(&packed);
+            out.extend_from_slice(&scale.to_le_bytes());
+        }
+    }
 
     fn push_f16(out: &mut Vec<u8>, slice: &[f32]) {
         for &v in slice {
@@ -54,14 +56,18 @@ pub fn export_acoustic_section(
     push_f16(&mut out, &model.voice_emb.weight);
     push_f16(&mut out, &model.frame_pos.weight);
     push_f16(&mut out, &model.frame_pos.bias);
-    push_f16(&mut out, &model.dw_conv.weight);
-    push_f16(&mut out, &model.dw_conv.bias);
+    for b in &model.blocks {
+        push_f16(&mut out, &b.dw_conv.weight);
+        push_f16(&mut out, &b.dw_conv.bias);
+    }
     for r in &model.rglrus {
         let mut tmp = vec![0.0f32; r.param_count()];
         r.copy_params_to(&mut tmp);
         push_f16(&mut out, &tmp);
     }
-    push_f16(&mut out, &model.norm.gamma);
+    for b in &model.blocks {
+        push_f16(&mut out, &b.norm.gamma);
+    }
     for f in &model.films {
         push_f16(&mut out, &f.gamma);
         push_f16(&mut out, &f.beta);
@@ -84,173 +90,6 @@ pub fn export_acoustic_section(
     }
 
     Ok(out)
-}
-
-/// Builds a compact starter `KKGD` Japanese G2P exception dictionary covering everyday kanji words,
-/// greetings, weather, time, and technical/TTS terms.
-#[optimize(size)]
-pub fn build_starter_g2p_dict() -> Vec<u8> {
-    const ENTRIES: &[(&str, &str, u8)] = &[
-        ("今日", "キョウ", 1),
-        ("明日", "アシタ", 3),
-        ("昨日", "キノウ", 2),
-        ("毎日", "マイニチ", 1),
-        ("今朝", "ケサ", 1),
-        ("今夜", "コンヤ", 1),
-        ("天気", "テンキ", 1),
-        ("良い", "ヨイ", 1),
-        ("いい", "イイ", 1),
-        ("晴れ", "ハレ", 2),
-        ("雨", "アメ", 1),
-        ("風", "カゼ", 0),
-        ("気温", "キオン", 0),
-        ("東京", "トウキョウ", 0),
-        ("大阪", "オオサカ", 0),
-        ("日本", "ニホン", 2),
-        ("日本語", "ニホンゴ", 0),
-        ("音声", "オンセイ", 1),
-        ("音声合成", "オンセイゴウセイ", 5),
-        ("合成", "ゴウセイ", 0),
-        ("軽量", "ケイリョウ", 0),
-        ("高速", "コウソク", 0),
-        ("純", "ジュン", 1),
-        ("モデル", "モデル", 1),
-        ("量子化", "リョウシカ", 0),
-        ("学習", "ガクシュウ", 0),
-        ("推論", "スイロン", 0),
-        ("速度", "ソクド", 1),
-        ("品質", "ヒンシツ", 0),
-        ("時間", "ジカン", 0),
-        ("午前", "ゴゼン", 1),
-        ("午後", "ゴゴ", 1),
-        ("会議", "カイギ", 1),
-        ("開始", "カイシ", 0),
-        ("予定", "ヨテイ", 0),
-        ("確認", "カクニン", 0),
-        ("準備", "ジュンビ", 1),
-        ("完了", "カンリョウ", 0),
-        ("実行", "ジッコウ", 0),
-        ("結果", "ケッカ", 0),
-        ("報告", "ホウコク", 0),
-        ("質問", "シツモン", 0),
-        ("問題", "モンダイ", 0),
-        ("解決", "カイケツ", 0),
-        ("開発", "カイハツ", 0),
-        ("設計", "セッケイ", 0),
-        ("実装", "ジッソウ", 0),
-        ("検証", "ケンショウ", 0),
-        ("実験", "ジッケン", 0),
-        ("評価", "ヒョウカ", 1),
-        ("比較", "ヒカク", 0),
-        ("改善", "カイゼン", 0),
-        ("最適", "サイテキ", 0),
-        ("最小", "サイショウ", 0),
-        ("最大", "サイダイ", 0),
-        ("合計", "ゴウケイ", 0),
-        ("容量", "ヨウリョウ", 3),
-        ("電車", "デンシャ", 0),
-        ("駅", "エキ", 1),
-        ("到着", "トウチャク", 0),
-        ("出発", "シュッパツ", 0),
-        ("散歩", "サンポ", 0),
-        ("公園", "コウエン", 0),
-        ("図書館", "トショカン", 2),
-        ("音楽", "オンガク", 1),
-        ("映画", "エイガ", 1),
-        ("料理", "リョウリ", 1),
-        ("朝食", "チョウショク", 0),
-        ("昼食", "チュウショク", 0),
-        ("夕食", "ユウショク", 0),
-        ("仕事", "シゴト", 0),
-        ("休み", "ヤスミ", 3),
-        ("元気", "ゲンキ", 1),
-        ("大丈夫", "ダイジョウブ", 3),
-        ("本当", "ホントウ", 0),
-        ("お願い", "オネガイ", 0),
-        ("感謝", "カンシャ", 1),
-        ("安心", "アンシン", 0),
-        ("注意", "チュウイ", 1),
-        ("重要", "ジュウヨウ", 0),
-        ("必要", "ヒツヨウ", 0),
-        ("可能", "カノウ", 0),
-        ("簡単", "カンタン", 0),
-        ("便利", "ベンリ", 1),
-        ("新しい", "アタラシイ", 4),
-        ("美しい", "ウツクシイ", 4),
-        ("楽しい", "タノシイ", 3),
-        ("美味しい", "オイシイ", 3),
-        ("嬉しい", "ウレシイ", 3),
-        ("寒い", "サムイ", 2),
-        ("暑い", "アツイ", 2),
-        ("暖かい", "アタタカイ", 4),
-        ("涼しい", "スズシイ", 3),
-        ("静か", "シズカ", 1),
-        ("明るい", "アカルイ", 0),
-        ("早い", "ハヤイ", 2),
-        ("速い", "ハヤイ", 2),
-        ("高い", "タカイ", 2),
-        ("低い", "ヒクイ", 2),
-        ("大きい", "オオキイ", 3),
-        ("小さい", "チイサイ", 3),
-        ("多い", "オオイ", 1),
-        ("少ない", "スクナイ", 3),
-        ("私", "ワタシ", 0),
-        ("僕", "ボク", 1),
-        ("彼", "カレ", 1),
-        ("彼女", "カノジョ", 1),
-        ("皆さん", "ミナサン", 2),
-        ("先生", "センセイ", 3),
-        ("友達", "トモダチ", 0),
-        ("家族", "カゾク", 1),
-        ("世界", "セカイ", 1),
-        ("未来", "ミライ", 1),
-        ("自然", "シゼン", 0),
-        ("言葉", "コトバ", 3),
-        ("声", "コエ", 1),
-        ("音", "オト", 2),
-        ("春", "ハル", 1),
-        ("夏", "ナツ", 2),
-        ("秋", "アキ", 1),
-        ("冬", "フユ", 2),
-        ("桜", "サクラ", 0),
-        ("山", "ヤマ", 2),
-        ("海", "ウミ", 1),
-        ("空", "ソラ", 1),
-        ("星", "ホシ", 0),
-        ("花", "ハナ", 2),
-        ("水", "ミズ", 0),
-        ("お茶", "オチャ", 0),
-        ("本", "ホン", 1),
-        ("手紙", "テガミ", 0),
-        ("写真", "シャシン", 0),
-        ("電話", "デンワ", 0),
-        ("名前", "ナマエ", 0),
-        ("場所", "バショ", 0),
-        ("理由", "リユウ", 0),
-        ("方法", "ホウホウ", 0),
-        ("意味", "イミ", 1),
-        ("経験", "ケイケン", 0),
-        ("目標", "モクヒョウ", 0),
-        ("成功", "セイコウ", 0),
-        ("挑戦", "チョウセン", 0),
-        ("協力", "キョウリョク", 0),
-        ("健康", "ケンコウ", 0),
-        ("運動", "ウンドウ", 0),
-        ("旅行", "リョコウ", 0),
-        ("買い物", "カイモノ", 0),
-        ("約束", "ヤクソク", 0),
-        ("説明", "セツメイ", 0),
-        ("連絡", "レンラク", 0),
-        ("相談", "ソウダン", 0),
-        ("挨拶", "アイサツ", 1),
-        ("返事", "ヘンジ", 3),
-    ];
-
-    let mut builder = DictBuilder::new();
-    for &(surface, kana, accent) in ENTRIES {
-        builder.insert(surface, kana, accent);
-    }
-    builder.build()
 }
 
 /// Packs acoustic, duration, optional `KKGD` dictionary, and optional metadata into a `.kkts` file.
@@ -290,19 +129,26 @@ mod tests {
 
     #[test]
     fn train_to_kkts_to_engine_exact_parity_f16_and_i8() {
+        check_parity(ArchKind::HybridConvRgLruBit158, 1);
+        check_parity(ArchKind::HybridConvBiRgLruBit158, 3);
+    }
+
+    fn check_parity(arch: ArchKind, num_blocks: usize) {
         let ac_cfg = StudentConfig {
-            arch: ArchKind::HybridConvRgLruBit158,
+            arch,
             channels: 16,
             hidden_dim: 32,
             kernel_size: 3,
-            num_loops: 2,
+            num_loops: 3,
+            num_blocks,
             seed: 11,
         };
         let dur_cfg = DurationTrainConfig {
             channels: 16,
             hidden_dim: 32,
             kernel_size: 3,
-            num_loops: 2,
+            num_loops: 3,
+            bidirectional: arch == ArchKind::HybridConvBiRgLruBit158,
             seed: 22,
         };
 
@@ -340,7 +186,7 @@ mod tests {
                     [r, 1.0 - r, (1.0 + num_frames as f32).ln() / 4.0]
                 })
                 .collect(),
-            target_135: vec![0.0f32; num_frames * ACOUSTIC_DIM],
+            target_f16: vec![0; num_frames * ACOUSTIC_DIM],
         };
         let mut train_ac_out = vec![0.0f32; num_frames * ACOUSTIC_DIM];
         acoustic.forward(&ac_sample, &mut train_ac_out);
@@ -350,7 +196,7 @@ mod tests {
                 &acoustic,
                 &duration,
                 head_quant,
-                Some(build_starter_g2p_dict()),
+                None,
                 Some(b"karikari-test".to_vec()),
             )
             .expect("export kkts");
@@ -386,7 +232,7 @@ mod tests {
 
             // 3. End-to-end Japanese text -> WAV synthesis via TtsEngine
             let (wav, info) =
-                engine.synthesize_text_wav("今日は良い天気ですね。", 0, 1.0, 42).unwrap();
+                engine.synthesize_text_wav("キョウハ、ヨイテンキデスネ。", 0, 1.0, 42).unwrap();
             assert_eq!(&wav[0..4], b"RIFF");
             assert_eq!(&wav[8..12], b"WAVE");
             assert!(info.num_frames > 10);

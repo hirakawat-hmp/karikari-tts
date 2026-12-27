@@ -1,27 +1,29 @@
 use std::hint::black_box;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::thread;
 use std::time::Instant;
 
 use karikari_core::container::{ContainerView, SectionKind};
+use karikari_core::g2p::CHIBI_SYMBOLS;
 use karikari_core::quant::pack_ternary5;
 use karikari_core::{ACOUSTIC_DIM, CEP_CAUSAL, HARMONIC_DIM, HOP_LENGTH, QuantKind, SAMPLE_RATE};
 use karikari_engine::TtsEngine;
 use karikari_engine::bitlinear::ternary5_matvec;
+use karikari_engine::g2p::{Dictionary, text_to_chibi_input};
 use karikari_engine::vocoder::{DEFAULT_PEAK_LIMIT, Vocoder, encode_log_f0};
 use karikari_engine::wav::encode_pcm16;
 use karikari_train::ablation::{
     AcousticSample, ArchKind, StudentConfig, TrainConfig, run_ablation_experiment,
 };
 use karikari_train::duration::{DurationSample, DurationTrainConfig, train_duration_model};
-use karikari_train::export::{build_starter_g2p_dict, export_kkts_bundle};
+use karikari_train::export::export_kkts_bundle;
+use karikari_train::lexicon::parse_lexicon;
 use karikari_train::loss::AcousticLossWeights;
 use karikari_train::parallel::default_num_threads;
-use karikari_train::safetensors::TeacherCacheRecord;
+use karikari_train::safetensors::parse_corpus_line;
 use karikari_train::teacher::{
-    ChibiTtsTeacher, builtin_japanese_corpus, read_teacher_cache, write_teacher_cache,
+    ChibiTtsTeacher, builtin_japanese_corpus, dump_teacher_cache, for_each_cached, read_corpus,
+    read_teacher_cache,
 };
 
 #[optimize(size)]
@@ -32,12 +34,17 @@ fn print_help() {
          \x20 karikari info                                  Show engine constants\n\
          \x20 karikari bench-bitlinear                       Run Ternary5 matvec verification & timing (JSON)\n\
          \x20 karikari synth-test [-o <out.wav>]             Synthesize a 40-frame voiced+unvoiced vocoder test\n\
-         \x20 karikari dump-teacher --model <path> --out <kktc> [--wav-sample <wav>] [--threads N]\n\
-         \x20                                                Run pure-Rust chibi-tts teacher & dump KKTC cache\n\
+         \x20 karikari dump-teacher --model <path> --out <kktc> [--corpus <ids.jsonl>] [--split train] [--limit N] [--wav-sample <wav>] [--threads N]\n\
+         \x20                                                Run pure-Rust chibi-tts teacher on a corpus (both voices) & dump KKTC cache\n\
          \x20 karikari ablate --cache <kktc> [--suite all|iso-width|iso-100k|iso-150k] [--epochs N] [--batch N] [--threads N] [--save-dir <dir>]\n\
          \x20                                                Run Phase 2 pure-Rust architecture ablation\n\
-         \x20 karikari train-kkts --cache <kktc> --out <f16.kkts> [--out-i8 <i8.kkts>] [--epochs N] [--dur-epochs N] [--batch N] [--threads N]\n\
-         \x20                                                Train HybridConvRgLruBit158 + duration model and export .kkts\n\
+         \x20 karikari train-kkts --cache <train.kktc> --eval-cache <validation.kktc> --out <f16.kkts> [--out-i8 <i8.kkts>] [--dict <kkgd>]\n\
+         \x20                 [--arch bi|causal] [--channels N] [--hidden N] [--loops N] [--blocks N] [--epochs N] [--dur-epochs N] [--batch N] [--lr X] [--threads N]\n\
+         \x20                                                Train the acoustic and duration models and export .kkts\n\
+         \x20 karikari build-dict --lexicon <lexicon.tsv> --out <kkgd>\n\
+         \x20                                                Pack a G2P dictionary\n\
+         \x20 karikari g2p --dict <kkgd> (--text <text> | --sentences <file> | --corpus <ids.jsonl> [--split test] [--show N])\n\
+         \x20                                                Print tokens, write a corpus for dump-teacher, or measure reading errors\n\
          \x20 karikari synth --model <model.kkts> --text <text> --out <out.wav> [--voice 0|1] [--speed 1.0] [--seed 42]\n\
          \x20                                                Synthesize Japanese speech end-to-end from a .kkts bundle"
     );
@@ -257,134 +264,105 @@ fn synthesize_frames_to_wav(
     Ok((rms, peak))
 }
 
-#[optimize(size)]
-fn run_dump_teacher(args: &[String]) -> ExitCode {
-    let mut model_path: Option<String> = None;
-    let mut out_path: Option<String> = None;
-    let mut wav_sample: Option<String> = None;
-    let mut num_threads = default_num_threads();
+/// `--name value` arguments of a command.
+struct Flags<'a>(Vec<(&'a str, &'a str)>);
 
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--model" => {
-                if i + 1 >= args.len() {
-                    eprintln!("missing value after --model");
-                    return ExitCode::FAILURE;
+impl<'a> Flags<'a> {
+    #[optimize(size)]
+    fn parse(args: &'a [String], known: &[&str]) -> Result<Self, String> {
+        args.chunks(2)
+            .map(|pair| match pair {
+                [name, _] if !known.contains(&name.as_str()) => {
+                    Err(format!("unknown argument: {name}"))
                 }
-                model_path = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--out" => {
-                if i + 1 >= args.len() {
-                    eprintln!("missing value after --out");
-                    return ExitCode::FAILURE;
-                }
-                out_path = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--wav-sample" => {
-                if i + 1 >= args.len() {
-                    eprintln!("missing value after --wav-sample");
-                    return ExitCode::FAILURE;
-                }
-                wav_sample = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--threads" => {
-                if i + 1 >= args.len() {
-                    eprintln!("missing value after --threads");
-                    return ExitCode::FAILURE;
-                }
-                match args[i + 1].parse::<usize>() {
-                    Ok(n) if n > 0 => num_threads = n,
-                    _ => {
-                        eprintln!("invalid --threads value: {}", args[i + 1]);
-                        return ExitCode::FAILURE;
-                    }
-                }
-                i += 2;
-            }
-            other => {
-                eprintln!("unknown dump-teacher argument: {other}");
-                return ExitCode::FAILURE;
-            }
-        }
+                [name, value] => Ok((name.as_str(), value.as_str())),
+                _ => Err(format!("missing value after {}", pair[0])),
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
     }
 
-    let (Some(model_path), Some(out_path)) = (model_path, out_path) else {
-        eprintln!("dump-teacher requires --model <model.safetensors> --out <cache.kktc>");
-        return ExitCode::FAILURE;
+    fn get(&self, name: &str) -> Option<&'a str> {
+        self.0.iter().rev().find(|(n, _)| *n == name).map(|&(_, value)| value)
+    }
+
+    /// The positive whole number given for `name`, or `default`.
+    fn number(&self, name: &str, default: usize) -> Result<usize, String> {
+        match self.get(name) {
+            None => Ok(default),
+            Some(value) => value
+                .parse()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| format!("invalid {name} value: {value}")),
+        }
+    }
+}
+
+fn fail(message: &str) -> ExitCode {
+    eprintln!("{message}");
+    ExitCode::FAILURE
+}
+
+#[optimize(size)]
+fn run_dump_teacher(args: &[String]) -> ExitCode {
+    let flags = match Flags::parse(
+        args,
+        &["--model", "--out", "--corpus", "--split", "--limit", "--wav-sample", "--threads"],
+    ) {
+        Ok(flags) => flags,
+        Err(err) => return fail(&err),
     };
+    let (Some(model_path), Some(out_path)) = (flags.get("--model"), flags.get("--out")) else {
+        return fail("dump-teacher requires --model <model.safetensors> --out <cache.kktc>");
+    };
+    let (num_threads, limit) = match (
+        flags.number("--threads", default_num_threads()),
+        flags.number("--limit", usize::MAX),
+    ) {
+        (Ok(threads), Ok(limit)) => (threads, limit),
+        (Err(err), _) | (_, Err(err)) => return fail(&err),
+    };
+    let mut corpus = match flags.get("--corpus") {
+        Some(path) => match read_corpus(Path::new(path), flags.get("--split").unwrap_or("train")) {
+            Ok(corpus) => corpus,
+            Err(err) => return fail(&format!("failed to read corpus {path}: {err}")),
+        },
+        None => builtin_japanese_corpus(),
+    };
+    corpus.truncate(limit);
 
     let t_load = Instant::now();
-    let teacher = match ChibiTtsTeacher::from_safetensors_file(Path::new(&model_path)) {
-        Ok(t) => Arc::new(t),
-        Err(err) => {
-            eprintln!("failed to load teacher model {model_path}: {err}");
-            return ExitCode::FAILURE;
-        }
+    let teacher = match ChibiTtsTeacher::from_safetensors_file(Path::new(model_path)) {
+        Ok(t) => t,
+        Err(err) => return fail(&format!("failed to load teacher model {model_path}: {err}")),
     };
     let load_ms = t_load.elapsed().as_secs_f64() * 1_000.0;
 
-    let corpus = builtin_japanese_corpus();
-    let n = corpus.len();
-    let active_threads = num_threads.min(n).max(1);
-
     let t_run = Instant::now();
-    let shard_results: Result<Vec<Vec<TeacherCacheRecord>>, String> = thread::scope(|s| {
-        let mut handles = Vec::with_capacity(active_threads);
-        for tid in 0..active_threads {
-            let start = (tid * n) / active_threads;
-            let end = ((tid + 1) * n) / active_threads;
-            let slice = &corpus[start..end];
-            let teacher_ref = Arc::clone(&teacher);
-            handles.push(s.spawn(move || -> Result<Vec<TeacherCacheRecord>, String> {
-                let mut local = Vec::with_capacity(slice.len());
-                for u in slice {
-                    let rec = teacher_ref
-                        .synthesize_features(&u.token_ids, &u.stress, u.voice_id, 1.0)
-                        .map_err(|e| format!("utterance {}: {e}", u.id))?;
-                    local.push(rec);
-                }
-                Ok(local)
-            }));
-        }
-        let mut all = Vec::with_capacity(active_threads);
-        for h in handles {
-            all.push(h.join().map_err(|_| "teacher worker thread panicked".to_string())??);
-        }
-        Ok(all)
-    });
-
-    let records: Vec<TeacherCacheRecord> = match shard_results {
-        Ok(shards) => shards.into_iter().flatten().collect(),
-        Err(err) => {
-            eprintln!("teacher synthesis failed: {err}");
-            return ExitCode::FAILURE;
-        }
+    let total_frames = match dump_teacher_cache(&teacher, &corpus, num_threads, Path::new(out_path))
+    {
+        Ok(frames) => frames,
+        Err(err) => return fail(&format!("teacher synthesis failed: {err}")),
     };
     let synth_s = t_run.elapsed().as_secs_f64();
-
-    if let Err(err) = write_teacher_cache(Path::new(&out_path), &records) {
-        eprintln!("failed to write KKTC cache {out_path}: {err}");
-        return ExitCode::FAILURE;
-    }
-
-    let total_frames: usize = records.iter().map(TeacherCacheRecord::num_frames).sum();
     let total_audio_s = (total_frames as f64) * (HOP_LENGTH as f64) / (SAMPLE_RATE as f64);
-    let cache_bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    let cache_bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     println!(
-        "dump-teacher ok | load={load_ms:.1}ms | utterances={} | frames={total_frames} | audio={total_audio_s:.1}s | elapsed={synth_s:.2}s ({active_threads} threads, RTF={:.4}) | cache={out_path} ({:.2} MB)",
-        records.len(),
+        "dump-teacher ok | load={load_ms:.1}ms | utterances={} | frames={total_frames} | audio={total_audio_s:.1}s | elapsed={synth_s:.2}s ({num_threads} threads, RTF={:.4}) | cache={out_path} ({:.2} MB)",
+        corpus.len(),
         synth_s / total_audio_s,
         cache_bytes as f64 / (1024.0 * 1024.0)
     );
 
-    if let Some(wav_path) = wav_sample
-        && let Some(first) = records.first()
+    if let Some(wav_path) = flags.get("--wav-sample")
+        && let Some(u) = corpus.first()
     {
-        match synthesize_frames_to_wav(&first.frames_135, Path::new(&wav_path), 42) {
+        let first = match teacher.synthesize_features(&u.token_ids, &u.stress, u.voice_id, 1.0) {
+            Ok(first) => first,
+            Err(err) => return fail(&format!("teacher synthesis failed: {err}")),
+        };
+        match synthesize_frames_to_wav(&first.frames_135, Path::new(wav_path), 42) {
             Ok((rms, peak)) => {
                 println!(
                     "teacher-wav ok | frames={} | rms={rms:.4} | peak={peak:.4} | wav={wav_path}",
@@ -547,6 +525,7 @@ fn run_ablate(args: &[String]) -> ExitCode {
                     hidden_dim: 512,
                     kernel_size: 7,
                     num_loops: 6,
+                    num_blocks: 1,
                     seed: 42,
                 },
             ));
@@ -561,6 +540,7 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 hidden_dim: 576,
                 kernel_size: 7,
                 num_loops: 6,
+                num_blocks: 1,
                 seed: 42,
             },
         ));
@@ -572,6 +552,7 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 hidden_dim: 768,
                 kernel_size: 7,
                 num_loops: 6,
+                num_blocks: 1,
                 seed: 42,
             },
         ));
@@ -583,6 +564,7 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 hidden_dim: 640,
                 kernel_size: 7,
                 num_loops: 6,
+                num_blocks: 1,
                 seed: 42,
             },
         ));
@@ -594,6 +576,7 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 hidden_dim: 640,
                 kernel_size: 7,
                 num_loops: 6,
+                num_blocks: 1,
                 seed: 42,
             },
         ));
@@ -607,6 +590,7 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 hidden_dim: 704,
                 kernel_size: 7,
                 num_loops: 6,
+                num_blocks: 1,
                 seed: 42,
             },
         ));
@@ -618,6 +602,7 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 hidden_dim: 1152,
                 kernel_size: 7,
                 num_loops: 6,
+                num_blocks: 1,
                 seed: 42,
             },
         ));
@@ -629,6 +614,7 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 hidden_dim: 1024,
                 kernel_size: 7,
                 num_loops: 6,
+                num_blocks: 1,
                 seed: 42,
             },
         ));
@@ -640,6 +626,7 @@ fn run_ablate(args: &[String]) -> ExitCode {
                 hidden_dim: 1024,
                 kernel_size: 7,
                 num_loops: 6,
+                num_blocks: 1,
                 seed: 42,
             },
         ));
@@ -661,7 +648,7 @@ fn run_ablate(args: &[String]) -> ExitCode {
     }
 
     let train_cfg = TrainConfig { epochs, batch_size, num_threads, ..TrainConfig::default() };
-    let loss_w = AcousticLossWeights { log_f0: 20.0, ..AcousticLossWeights::default() };
+    let loss_w = AcousticLossWeights::default();
 
     println!(
         "\n| Model | Params | Size (F16 head) | Size (I8 head) | Eval Loss | Causal LSD (dB) | Noise LSD (dB) | F0 RMSE (cents) | Short F0 | Long F0 | Quest F0 | 1T RTF | Train s |"
@@ -709,142 +696,172 @@ fn run_ablate(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `build-dict`: packs the text form of a dictionary.
 #[optimize(size)]
-fn run_train_kkts(args: &[String]) -> ExitCode {
-    let mut cache_path: Option<String> = None;
-    let mut out_path: Option<String> = None;
-    let mut out_i8_path: Option<String> = None;
-    let mut epochs = 100usize;
-    let mut dur_epochs = 120usize;
-    let mut batch_size = 8usize;
-    let mut num_threads = default_num_threads();
-
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--cache" => {
-                if i + 1 >= args.len() {
-                    eprintln!("missing value after --cache");
-                    return ExitCode::FAILURE;
-                }
-                cache_path = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--out" => {
-                if i + 1 >= args.len() {
-                    eprintln!("missing value after --out");
-                    return ExitCode::FAILURE;
-                }
-                out_path = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--out-i8" => {
-                if i + 1 >= args.len() {
-                    eprintln!("missing value after --out-i8");
-                    return ExitCode::FAILURE;
-                }
-                out_i8_path = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--epochs" => {
-                if i + 1 >= args.len() {
-                    eprintln!("missing value after --epochs");
-                    return ExitCode::FAILURE;
-                }
-                match args[i + 1].parse::<usize>() {
-                    Ok(n) if n > 0 => epochs = n,
-                    _ => {
-                        eprintln!("invalid --epochs value: {}", args[i + 1]);
-                        return ExitCode::FAILURE;
-                    }
-                }
-                i += 2;
-            }
-            "--dur-epochs" => {
-                if i + 1 >= args.len() {
-                    eprintln!("missing value after --dur-epochs");
-                    return ExitCode::FAILURE;
-                }
-                match args[i + 1].parse::<usize>() {
-                    Ok(n) if n > 0 => dur_epochs = n,
-                    _ => {
-                        eprintln!("invalid --dur-epochs value: {}", args[i + 1]);
-                        return ExitCode::FAILURE;
-                    }
-                }
-                i += 2;
-            }
-            "--batch" => {
-                if i + 1 >= args.len() {
-                    eprintln!("missing value after --batch");
-                    return ExitCode::FAILURE;
-                }
-                match args[i + 1].parse::<usize>() {
-                    Ok(n) if n > 0 => batch_size = n,
-                    _ => {
-                        eprintln!("invalid --batch value: {}", args[i + 1]);
-                        return ExitCode::FAILURE;
-                    }
-                }
-                i += 2;
-            }
-            "--threads" => {
-                if i + 1 >= args.len() {
-                    eprintln!("missing value after --threads");
-                    return ExitCode::FAILURE;
-                }
-                match args[i + 1].parse::<usize>() {
-                    Ok(n) if n > 0 => num_threads = n,
-                    _ => {
-                        eprintln!("invalid --threads value: {}", args[i + 1]);
-                        return ExitCode::FAILURE;
-                    }
-                }
-                i += 2;
-            }
-            other => {
-                eprintln!("unknown train-kkts argument: {other}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-
-    let (Some(cache_path), Some(out_path)) = (cache_path, out_path) else {
-        eprintln!("train-kkts requires --cache <cache.kktc> --out <model.kkts>");
-        return ExitCode::FAILURE;
+fn build_dict(flags: &Flags) -> Result<(), String> {
+    let (Some(lexicon), Some(out)) = (flags.get("--lexicon"), flags.get("--out")) else {
+        return Err("build-dict requires --lexicon <lexicon.tsv> --out <dictionary.kkgd>".into());
     };
+    let text = std::fs::read_to_string(lexicon).map_err(|err| format!("{lexicon}: {err}"))?;
+    let dict = parse_lexicon(&text).map_err(|err| format!("{lexicon}: {err}"))?;
+    let bytes = dict.to_bytes();
+    std::fs::write(out, &bytes).map_err(|err| format!("{out}: {err}"))?;
+    println!("build-dict ok | words={} | bytes={} | dict={out}", dict.words.len(), bytes.len());
+    Ok(())
+}
 
-    let records = match read_teacher_cache(Path::new(&cache_path)) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("failed to read KKTC cache {cache_path}: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let corpus_meta = builtin_japanese_corpus();
-    let use_builtin_split = records.len() == corpus_meta.len();
-    let mut train_ac = Vec::new();
-    let mut eval_ac = Vec::new();
-    let mut train_dur = Vec::new();
-    let mut eval_dur = Vec::new();
-
-    for (idx, rec) in records.iter().enumerate() {
-        let (is_eval, category) = if use_builtin_split {
-            (corpus_meta[idx].is_eval, corpus_meta[idx].category)
-        } else {
-            (idx % 5 == 4, AcousticSample::infer_category(rec))
+/// `g2p`: prints the tokens of a text, or compares the readings of a corpus with the dictionary's.
+#[optimize(size)]
+fn run_g2p(flags: &Flags) -> Result<(), String> {
+    let path = flags.get("--dict").ok_or("g2p requires --dict <dictionary.kkgd>")?;
+    let bytes = std::fs::read(path).map_err(|err| format!("{path}: {err}"))?;
+    let t0 = Instant::now();
+    let dict = Dictionary::parse(&bytes).map_err(|err| format!("{path}: {err}"))?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let show = |ids: &[u16], stress: &[i8]| -> String {
+        let mark = |(&id, &s): (&u16, &i8)| {
+            let symbol = CHIBI_SYMBOLS[usize::from(id)];
+            let accent = if id < 18 || symbol == "N" || symbol == "cl" { s } else { 0 };
+            format!("{symbol}{}", ["", "", "-", "'"][accent.clamp(0, 3) as usize])
         };
-        let ac_s = AcousticSample::from_teacher_record(idx, category, rec);
-        let dur_s = DurationSample::from_teacher_record(rec);
-        if is_eval {
-            eval_ac.push(ac_s);
-            eval_dur.push(dur_s);
-        } else {
-            train_ac.push(ac_s);
-            train_dur.push(dur_s);
+        ids.iter().zip(stress).map(mark).collect::<Vec<_>>().join(" ")
+    };
+    if let Some(text) = flags.get("--text") {
+        let (ids, stress) = text_to_chibi_input(text, Some(&dict));
+        println!("{}", show(&ids, &stress));
+        return Ok(());
+    }
+    if let Some(path) = flags.get("--sentences") {
+        // A corpus for `dump-teacher`, from a file with one sentence in each line.
+        let text = std::fs::read_to_string(path).map_err(|err| format!("{path}: {err}"))?;
+        for (i, line) in text.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate() {
+            let (ids, stress) = text_to_chibi_input(line, Some(&dict));
+            let escaped = line.replace('\\', "\\\\").replace('"', "\\\"").replace('\t', " ");
+            println!(
+                "{{\"id\": \"{i}\", \"split\": \"train\", \"text\": \"{escaped}\", \"tokens\": {ids:?}, \"stress\": {stress:?}}}"
+            );
+        }
+        return Ok(());
+    }
+    let corpus = flags
+        .get("--corpus")
+        .ok_or("g2p requires --text, --sentences <file> or --corpus <ids.jsonl>")?;
+    let split = flags.get("--split").unwrap_or("test");
+    let errors_shown = flags.number("--show", 5)?;
+    let lines = std::fs::read_to_string(corpus).map_err(|err| format!("{corpus}: {err}"))?;
+    let (mut sentences, mut exact, mut same_phones) = (0usize, 0usize, 0usize);
+    let (mut phone_errors, mut phones, mut stress_errors, mut stresses) = (0, 0, 0usize, 0usize);
+    let t0 = Instant::now();
+    for line in lines.lines() {
+        let line = parse_corpus_line(line).map_err(|err| format!("{corpus}: {err}"))?;
+        if line.split != split {
+            continue;
+        }
+        let (ids, stress) = text_to_chibi_input(&line.text, Some(&dict));
+        // Devoiced vowels count as the same phone, and boundaries are not phones.
+        let voiced = |ids: &[u16], stress: &[i8]| -> Vec<(u16, i8)> {
+            let phones = ids.iter().zip(stress).filter(|&(&id, _)| id >= 8);
+            phones.map(|(&id, &s)| (if id > 12 && id < 18 { id - 5 } else { id }, s)).collect()
+        };
+        let (ours, theirs) = (voiced(&ids, &stress), voiced(&line.token_ids, &line.stress));
+        let distance = edit_distance(&ours, &theirs);
+        sentences += 1;
+        phone_errors += distance;
+        phones += theirs.len();
+        if distance == 0 {
+            same_phones += 1;
+            stress_errors += ours.iter().zip(&theirs).filter(|(a, b)| a.1 != b.1).count();
+            stresses += theirs.len();
+        }
+        let same = ids == line.token_ids && stress == line.stress;
+        exact += usize::from(same);
+        if distance > 0 && sentences - same_phones <= errors_shown {
+            println!("{}\n  corpus {}", line.text, show(&line.token_ids, &line.stress));
+            println!("  ours   {}", show(&ids, &stress));
         }
     }
+    let percent = |a: usize, b: usize| 100.0 * a as f64 / b.max(1) as f64;
+    println!(
+        "g2p | dict={} bytes, loaded in {load_ms:.1} ms | sentences={sentences} ({:.3} ms each) | phone errors {:.2}% | sentences with the right phones {:.1}% | stress errors in those {:.2}% | identical {:.1}%",
+        bytes.len(),
+        t0.elapsed().as_secs_f64() * 1e3 / sentences.max(1) as f64,
+        percent(phone_errors, phones),
+        percent(same_phones, sentences),
+        percent(stress_errors, stresses),
+        percent(exact, sentences)
+    );
+    Ok(())
+}
+
+/// Levenshtein distance of two phone sequences, ignoring stress.
+fn edit_distance(a: &[(u16, i8)], b: &[(u16, i8)]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut diagonal = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let substituted = diagonal + usize::from(x.0 != y.0);
+            diagonal = row[j + 1];
+            row[j + 1] = substituted.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// Parses the arguments of a command and runs it.
+#[optimize(size)]
+fn run(args: &[String], known: &[&str], command: fn(&Flags) -> Result<(), String>) -> ExitCode {
+    match Flags::parse(args, known).and_then(|flags| command(&flags)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => fail(&err),
+    }
+}
+
+/// Trains both student models on teacher caches and writes them as a `.kkts` bundle.
+#[optimize(size)]
+fn train_kkts(flags: &Flags) -> Result<(), String> {
+    let (Some(cache_path), Some(eval_path), Some(out_path)) =
+        (flags.get("--cache"), flags.get("--eval-cache"), flags.get("--out"))
+    else {
+        return Err("train-kkts requires --cache <train.kktc> --eval-cache <validation.kktc> \
+                    --out <model.kkts>"
+            .to_string());
+    };
+    let epochs = flags.number("--epochs", 10)?;
+    let dur_epochs = flags.number("--dur-epochs", 10)?;
+    let batch_size = flags.number("--batch", 16)?;
+    let num_threads = flags.number("--threads", default_num_threads())?;
+    let arch = match flags.get("--arch") {
+        None | Some("bi") => ArchKind::HybridConvBiRgLruBit158,
+        Some("causal") => ArchKind::HybridConvRgLruBit158,
+        Some(other) => return Err(format!("unknown --arch {other} (bi or causal)")),
+    };
+    let ac_cfg = StudentConfig {
+        arch,
+        channels: flags.number("--channels", 128)?,
+        hidden_dim: flags.number("--hidden", 512)?,
+        kernel_size: 7,
+        num_loops: flags.number("--loops", 6)?,
+        num_blocks: flags.number("--blocks", 1)?,
+        seed: 42,
+    };
+    let mut train_cfg = TrainConfig { epochs, batch_size, num_threads, ..TrainConfig::default() };
+    if let Some(lr) = flags.get("--lr") {
+        train_cfg.lr_max = lr.parse().map_err(|_| format!("invalid --lr value: {lr}"))?;
+        train_cfg.lr_min = train_cfg.lr_max * 0.01;
+    }
+
+    let load = |path: &str| {
+        let (mut acoustic, mut duration) = (Vec::new(), Vec::new());
+        for_each_cached(Path::new(path), |rec| {
+            let category = AcousticSample::infer_category(&rec);
+            acoustic.push(AcousticSample::from_teacher_record(acoustic.len(), category, &rec));
+            duration.push(DurationSample::from_teacher_record(&rec));
+        })
+        .map_err(|err| format!("failed to read KKTC cache {path}: {err}"))?;
+        Ok::<_, String>((acoustic, duration))
+    };
+    let (train_ac, train_dur) = load(cache_path)?;
+    let (eval_ac, eval_dur) = load(eval_path)?;
 
     println!(
         "train-kkts | train={} utt | eval={} utt | ac_epochs={epochs} | dur_epochs={dur_epochs} | batch={batch_size} | threads={num_threads}",
@@ -866,17 +883,8 @@ fn run_train_kkts(args: &[String]) -> ExitCode {
         dur_metrics.train_secs
     );
 
-    // 2. Train winning ADR-0006 HybridConvRgLruBit158 (C128 H512 K7 L6)
-    let ac_cfg = StudentConfig {
-        arch: ArchKind::HybridConvRgLruBit158,
-        channels: 128,
-        hidden_dim: 512,
-        kernel_size: 7,
-        num_loops: 6,
-        seed: 42,
-    };
-    let train_cfg = TrainConfig { epochs, batch_size, num_threads, ..TrainConfig::default() };
-    let loss_w = AcousticLossWeights { log_f0: 20.0, ..AcousticLossWeights::default() };
+    // 2. Train the acoustic model
+    let loss_w = AcousticLossWeights::default();
     let (ac_model, ac_res) = run_ablation_experiment(
         "karikari-v2-hybrid-bit158",
         ac_cfg,
@@ -891,7 +899,12 @@ fn run_train_kkts(args: &[String]) -> ExitCode {
         ov.weighted_loss, ov.causal_lsd_db, ov.noise_lsd_db, ov.f0_rmse_cents, ac_res.train_seconds
     );
 
-    let dict_bytes = build_starter_g2p_dict();
+    let dict_bytes = match flags.get("--dict") {
+        Some(path) => {
+            Some(std::fs::read(path).map_err(|err| format!("failed to read {path}: {err}"))?)
+        }
+        None => None,
+    };
     let meta = b"karikari-tts-v2;arch=HybridConvRgLruBit158;voices=yamato,mio".to_vec();
 
     let save_bundle = |path_str: &str, head_q: QuantKind| -> Result<Vec<u8>, String> {
@@ -899,7 +912,7 @@ fn run_train_kkts(args: &[String]) -> ExitCode {
             &ac_model,
             &dur_model,
             head_q,
-            Some(dict_bytes.clone()),
+            dict_bytes.clone(),
             Some(meta.clone()),
         )
         .map_err(|e| e.to_string())?;
@@ -924,54 +937,33 @@ fn run_train_kkts(args: &[String]) -> ExitCode {
         Ok(bytes)
     };
 
-    let f16_bytes = match save_bundle(&out_path, QuantKind::F16) {
-        Ok(b) => b,
-        Err(err) => {
-            eprintln!("failed to export {out_path}: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if let Some(i8_path) = &out_i8_path
-        && let Err(err) = save_bundle(i8_path, QuantKind::I8)
-    {
-        eprintln!("failed to export {i8_path}: {err}");
-        return ExitCode::FAILURE;
+    let f16_bytes =
+        save_bundle(out_path, QuantKind::F16).map_err(|e| format!("export {out_path}: {e}"))?;
+    if let Some(i8_path) = flags.get("--out-i8") {
+        save_bundle(i8_path, QuantKind::I8).map_err(|e| format!("export {i8_path}: {e}"))?;
     }
 
     // Verify end-to-end karikari-engine inference speed on held-out eval utterances.
-    match TtsEngine::from_kkts_bytes(&f16_bytes) {
-        Ok(engine) => {
-            let t0 = Instant::now();
-            let mut total_samples = 0usize;
-            for rec in records.iter().enumerate().filter(|(i, _)| {
-                if use_builtin_split { corpus_meta[*i].is_eval } else { i % 5 == 4 }
-            }) {
-                if let Ok((pcm, _)) = engine.synthesize_tokens(
-                    &rec.1.token_ids,
-                    &rec.1.stress,
-                    rec.1.voice_id as usize,
-                    1.0,
-                    42,
-                ) {
-                    total_samples += pcm.len();
-                }
-            }
-            let elapsed = t0.elapsed().as_secs_f64();
-            let audio_s = total_samples as f64 / SAMPLE_RATE as f64;
-            println!(
-                "engine-e2e-bench (1 thread, dur+acoustic+vocoder) | audio={audio_s:.2}s | elapsed={elapsed:.3}s | RTF={:.4} ({:.1}x realtime)",
-                elapsed / audio_s.max(1e-6),
-                audio_s / elapsed.max(1e-6)
-            );
-        }
-        Err(err) => {
-            eprintln!("engine load verification failed: {err:?}");
-            return ExitCode::FAILURE;
-        }
+    let engine = TtsEngine::from_kkts_bytes(&f16_bytes)
+        .map_err(|err| format!("engine load verification failed: {err:?}"))?;
+    let t0 = Instant::now();
+    let mut total_samples = 0usize;
+    for sample in eval_dur.iter().take(32) {
+        let tokens: Vec<u16> = sample.token_ids.iter().map(|&t| t as u16).collect();
+        let stress: Vec<i8> = sample.stress_ids.iter().map(|&s| s as i8).collect();
+        let (pcm, _) = engine
+            .synthesize_tokens(&tokens, &stress, sample.voice_id, 1.0, 42)
+            .map_err(|err| format!("engine synthesis failed: {err:?}"))?;
+        total_samples += pcm.len();
     }
-
-    ExitCode::SUCCESS
+    let elapsed = t0.elapsed().as_secs_f64();
+    let audio_s = total_samples as f64 / SAMPLE_RATE as f64;
+    println!(
+        "engine-e2e-bench (1 thread, dur+acoustic+vocoder) | audio={audio_s:.2}s | elapsed={elapsed:.3}s | RTF={:.4} ({:.1}x realtime)",
+        elapsed / audio_s.max(1e-6),
+        audio_s / elapsed.max(1e-6)
+    );
+    Ok(())
 }
 
 #[optimize(size)]
@@ -1134,7 +1126,33 @@ fn main() -> ExitCode {
         Some("synth-test") => run_synth_test(&args[2..]),
         Some("dump-teacher") => run_dump_teacher(&args[2..]),
         Some("ablate") => run_ablate(&args[2..]),
-        Some("train-kkts") => run_train_kkts(&args[2..]),
+        Some("train-kkts") => run(
+            &args[2..],
+            &[
+                "--cache",
+                "--eval-cache",
+                "--dict",
+                "--out",
+                "--out-i8",
+                "--arch",
+                "--channels",
+                "--hidden",
+                "--loops",
+                "--blocks",
+                "--epochs",
+                "--dur-epochs",
+                "--batch",
+                "--lr",
+                "--threads",
+            ],
+            train_kkts,
+        ),
+        Some("build-dict") => run(&args[2..], &["--lexicon", "--out"], build_dict),
+        Some("g2p") => run(
+            &args[2..],
+            &["--dict", "--text", "--sentences", "--corpus", "--split", "--show"],
+            run_g2p,
+        ),
         Some("synth") => run_synth(&args[2..]),
         _ => {
             print_help();

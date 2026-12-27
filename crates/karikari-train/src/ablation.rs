@@ -16,12 +16,12 @@ use crate::conv::{DepthwiseConv1d, Film, Silu};
 use crate::layers::{BitLinear, Embedding, Int4Linear, Linear, RmsNorm};
 use crate::loss::{
     ANTI_CEP_END, AcousticLossWeights, CAUSAL_CEP_END, HARM_GAINS_END, LOG_F0_INDEX, NOISE_CEP_END,
-    NOISE_GAINS_END, acoustic_regression_loss,
+    NOISE_GAINS_END, acoustic_loss,
 };
 use crate::optim::AdamW;
-use crate::parallel::{accumulate_sample_gradients, default_num_threads};
+use crate::parallel::{accumulate_sample_gradients, balance, default_num_threads};
 use crate::rglru::RgLru;
-use crate::safetensors::{TeacherCacheRecord, f32_to_f16};
+use crate::safetensors::{TeacherCacheRecord, f16_to_f32, f32_to_f16};
 use crate::schedule::{CosineLr, clip_grad_norm};
 use crate::teacher::{
     CHIBI_QUESTION, CHIBI_STRESS_SIZE, CHIBI_VOCAB_SIZE, CHIBI_VOICES_DEFAULT, UtteranceCategory,
@@ -67,6 +67,8 @@ pub struct StudentConfig {
     pub hidden_dim: usize,
     pub kernel_size: usize,
     pub num_loops: usize,
+    /// Sets of `DWConv + RmsNorm + FFN` weights. 1 shares them between all loops.
+    pub num_blocks: usize,
     pub seed: u64,
 }
 
@@ -96,8 +98,9 @@ pub struct AcousticSample {
     pub stress_ids: Vec<usize>,
     /// Flattened `[num_frames, 3]`: `[rel, 1 - rel, log1p(dur) / 4]`.
     pub pos_feats: Vec<f32>,
-    /// Flattened `[num_frames, 135]` teacher acoustic targets.
-    pub target_135: Vec<f32>,
+    /// Flattened `[num_frames, 135]` teacher acoustic targets in half precision, since a whole corpus
+    /// of them is kept in memory. [`Self::target`] gives them back in `f32`.
+    pub target_f16: Vec<u16>,
 }
 
 impl AcousticSample {
@@ -141,8 +144,12 @@ impl AcousticSample {
             token_ids,
             stress_ids,
             pos_feats,
-            target_135: rec.frames_135.clone(),
+            target_f16: rec.frames_135.iter().map(|&v| f32_to_f16(v)).collect(),
         }
+    }
+
+    pub fn target(&self) -> Vec<f32> {
+        self.target_f16.iter().map(|&v| f16_to_f32(v)).collect()
     }
 
     /// Infers utterance category from record metadata when loading standalone `.kktc` files.
@@ -251,6 +258,15 @@ impl PointwiseLayer {
     }
 }
 
+/// One set of `DWConv + RmsNorm + FFN` weights.
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub dw_conv: DepthwiseConv1d,
+    pub norm: RmsNorm,
+    pw_expand: PointwiseLayer,
+    pw_project: PointwiseLayer,
+}
+
 /// Unified student acoustic model supporting all four ADR-0001 candidates.
 #[derive(Debug, Clone)]
 pub struct StudentAcousticModel {
@@ -259,11 +275,8 @@ pub struct StudentAcousticModel {
     pub stress_emb: Embedding,
     pub voice_emb: Embedding,
     pub frame_pos: Linear,
-    pub dw_conv: DepthwiseConv1d,
+    pub blocks: Vec<Block>,
     pub rglrus: Vec<RgLru>,
-    pub norm: RmsNorm,
-    pw_expand: PointwiseLayer,
-    pw_project: PointwiseLayer,
     pub films: Vec<Film>,
     pub out_norm: RmsNorm,
     pub head: Linear,
@@ -302,6 +315,18 @@ impl StudentAcousticModel {
             Vec::new()
         };
         let films = (0..l).map(|_| Film::new(c)).collect();
+        assert!((1..=l).contains(&config.num_blocks), "num_blocks must be in 1..=num_loops");
+        let blocks = (0..config.num_blocks as u64)
+            .map(|b| {
+                let s = s.wrapping_add(b * 1000);
+                Block {
+                    dw_conv: DepthwiseConv1d::new(c, config.kernel_size, s.wrapping_add(5)),
+                    norm: RmsNorm::new(c, 1e-5),
+                    pw_expand: PointwiseLayer::new(config.arch.is_i4(), c, h, s.wrapping_add(6)),
+                    pw_project: PointwiseLayer::new(config.arch.is_i4(), h, c, s.wrapping_add(7)),
+                }
+            })
+            .collect();
 
         Self {
             config,
@@ -309,11 +334,8 @@ impl StudentAcousticModel {
             stress_emb: Embedding::new(CHIBI_STRESS_SIZE, c, s.wrapping_add(2)),
             voice_emb: Embedding::new(CHIBI_VOICES_DEFAULT, c, s.wrapping_add(3)),
             frame_pos: Linear::new(3, c, s.wrapping_add(4)),
-            dw_conv: DepthwiseConv1d::new(c, config.kernel_size, s.wrapping_add(5)),
+            blocks,
             rglrus,
-            norm: RmsNorm::new(c, 1e-5),
-            pw_expand: PointwiseLayer::new(config.arch.is_i4(), c, h, s.wrapping_add(6)),
-            pw_project: PointwiseLayer::new(config.arch.is_i4(), h, c, s.wrapping_add(7)),
             films,
             out_norm: RmsNorm::new(c, 1e-5),
             head: Linear::new(c, ACOUSTIC_DIM, s.wrapping_add(8)),
@@ -337,13 +359,15 @@ impl StudentAcousticModel {
         self.stress_emb.zero_grad();
         self.voice_emb.zero_grad();
         self.frame_pos.zero_grad();
-        self.dw_conv.zero_grad();
+        for b in &mut self.blocks {
+            b.dw_conv.zero_grad();
+            b.norm.zero_grad();
+            b.pw_expand.zero_grad();
+            b.pw_project.zero_grad();
+        }
         for r in &mut self.rglrus {
             r.zero_grad();
         }
-        self.norm.zero_grad();
-        self.pw_expand.zero_grad();
-        self.pw_project.zero_grad();
         for f in &mut self.films {
             f.zero_grad();
         }
@@ -354,7 +378,9 @@ impl StudentAcousticModel {
     /// Computes exact parameter counts and packed `.kkts` byte sizes.
     #[optimize(size)]
     pub fn size_breakdown(&self) -> ModelSizeBreakdown {
-        let quantized_pw_params = self.pw_expand.param_count() + self.pw_project.param_count();
+        let of_blocks = |count: fn(&Block) -> usize| self.blocks.iter().map(count).sum::<usize>();
+        let quantized_pw_params =
+            of_blocks(|b| b.pw_expand.param_count() + b.pw_project.param_count());
         let rglru_params: usize = self.rglrus.iter().map(RgLru::param_count).sum();
         let film_params: usize = self.films.iter().map(|f| f.gamma.len() + f.beta.len()).sum();
         let f16_small_params = self.tok_emb.weight.len()
@@ -362,16 +388,14 @@ impl StudentAcousticModel {
             + self.voice_emb.weight.len()
             + self.frame_pos.weight.len()
             + self.frame_pos.bias.len()
-            + self.dw_conv.weight.len()
-            + self.dw_conv.bias.len()
+            + of_blocks(|b| b.dw_conv.weight.len() + b.dw_conv.bias.len() + b.norm.gamma.len())
             + rglru_params
-            + self.norm.gamma.len()
             + film_params
             + self.out_norm.gamma.len();
         let head_params = self.head.weight.len() + self.head.bias.len();
         let total_params = quantized_pw_params + f16_small_params + head_params;
 
-        let pw_bytes = self.pw_expand.packed_bytes() + self.pw_project.packed_bytes();
+        let pw_bytes = of_blocks(|b| b.pw_expand.packed_bytes() + b.pw_project.packed_bytes());
         let f16_small_bytes = f16_small_params * 2;
         let head_f16_bytes = head_params * 2;
         // Per-row I8 output head weight + F16 scale & F16 bias per output dim.
@@ -395,15 +419,18 @@ impl StudentAcousticModel {
         self.size_breakdown().total_params
     }
 
-    /// Exports `(packed_bytes, scale)` for the 1.58-bit `pw_expand` and `pw_project` layers.
+    /// Exports `(packed_bytes, scale)` for each block's 1.58-bit `pw_expand` and `pw_project`.
     #[optimize(size)]
-    pub(crate) fn export_pointwise_ternary5(&self) -> Option<PointwiseTernary5Pair> {
-        match (&self.pw_expand, &self.pw_project) {
-            (PointwiseLayer::Bit158(exp), PointwiseLayer::Bit158(proj)) => {
-                Some((exp.export_ternary5(), proj.export_ternary5()))
-            }
-            _ => None,
-        }
+    pub(crate) fn export_pointwise_ternary5(&self) -> Option<Vec<PointwiseTernary5Pair>> {
+        self.blocks
+            .iter()
+            .map(|b| match (&b.pw_expand, &b.pw_project) {
+                (PointwiseLayer::Bit158(exp), PointwiseLayer::Bit158(proj)) => {
+                    Some((exp.export_ternary5(), proj.export_ternary5()))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     #[optimize(size)]
@@ -419,16 +446,20 @@ impl StudentAcousticModel {
         push(&self.voice_emb.weight);
         push(&self.frame_pos.weight);
         push(&self.frame_pos.bias);
-        push(&self.dw_conv.weight);
-        push(&self.dw_conv.bias);
+        for b in &self.blocks {
+            push(&b.dw_conv.weight);
+            push(&b.dw_conv.bias);
+        }
         for r in &self.rglrus {
             let mut tmp = vec![0.0f32; r.param_count()];
             r.copy_params_to(&mut tmp);
             push(&tmp);
         }
-        push(&self.norm.gamma);
-        push(self.pw_expand.shadow_weight());
-        push(self.pw_project.shadow_weight());
+        for b in &self.blocks {
+            push(&b.norm.gamma);
+            push(b.pw_expand.shadow_weight());
+            push(b.pw_project.shadow_weight());
+        }
         for f in &self.films {
             push(&f.gamma);
             push(&f.beta);
@@ -452,16 +483,20 @@ impl StudentAcousticModel {
         pull(&mut self.voice_emb.weight);
         pull(&mut self.frame_pos.weight);
         pull(&mut self.frame_pos.bias);
-        pull(&mut self.dw_conv.weight);
-        pull(&mut self.dw_conv.bias);
+        for b in &mut self.blocks {
+            pull(&mut b.dw_conv.weight);
+            pull(&mut b.dw_conv.bias);
+        }
         for r in &mut self.rglrus {
             let mut tmp = vec![0.0f32; r.param_count()];
             pull(&mut tmp);
             r.copy_params_from(&tmp);
         }
-        pull(&mut self.norm.gamma);
-        pull(self.pw_expand.shadow_weight_mut());
-        pull(self.pw_project.shadow_weight_mut());
+        for b in &mut self.blocks {
+            pull(&mut b.norm.gamma);
+            pull(b.pw_expand.shadow_weight_mut());
+            pull(b.pw_project.shadow_weight_mut());
+        }
         for f in &mut self.films {
             pull(&mut f.gamma);
             pull(&mut f.beta);
@@ -487,17 +522,21 @@ impl StudentAcousticModel {
         add(&self.voice_emb.grad_weight);
         add(&self.frame_pos.grad_weight);
         add(&self.frame_pos.grad_bias);
-        add(&self.dw_conv.grad_weight);
-        add(&self.dw_conv.grad_bias);
+        for b in &self.blocks {
+            add(&b.dw_conv.grad_weight);
+            add(&b.dw_conv.grad_bias);
+        }
         for r in &self.rglrus {
             let n = r.param_count();
             let mut tmp = vec![0.0f32; n];
             r.copy_grads_to(&mut tmp);
             add(&tmp);
         }
-        add(&self.norm.grad_gamma);
-        add(self.pw_expand.grad_weight());
-        add(self.pw_project.grad_weight());
+        for b in &self.blocks {
+            add(&b.norm.grad_gamma);
+            add(b.pw_expand.grad_weight());
+            add(b.pw_project.grad_weight());
+        }
         for f in &self.films {
             add(&f.grad_gamma);
             add(&f.grad_beta);
@@ -514,8 +553,10 @@ impl StudentAcousticModel {
     pub fn export_packed_bytes(&self) -> Vec<u8> {
         let sz = self.size_breakdown();
         let mut out = Vec::with_capacity(sz.total_bytes_f16_head);
-        self.pw_expand.export_packed_into(&mut out);
-        self.pw_project.export_packed_into(&mut out);
+        for b in &self.blocks {
+            b.pw_expand.export_packed_into(&mut out);
+            b.pw_project.export_packed_into(&mut out);
+        }
 
         let mut push_f16 = |slice: &[f32]| {
             for &v in slice {
@@ -527,14 +568,18 @@ impl StudentAcousticModel {
         push_f16(&self.voice_emb.weight);
         push_f16(&self.frame_pos.weight);
         push_f16(&self.frame_pos.bias);
-        push_f16(&self.dw_conv.weight);
-        push_f16(&self.dw_conv.bias);
+        for b in &self.blocks {
+            push_f16(&b.dw_conv.weight);
+            push_f16(&b.dw_conv.bias);
+        }
         for r in &self.rglrus {
             let mut tmp = vec![0.0f32; r.param_count()];
             r.copy_params_to(&mut tmp);
             push_f16(&tmp);
         }
-        push_f16(&self.norm.gamma);
+        for b in &self.blocks {
+            push_f16(&b.norm.gamma);
+        }
         for f in &self.films {
             push_f16(&f.gamma);
             push_f16(&f.beta);
@@ -585,11 +630,16 @@ impl StudentAcousticModel {
         let mut rev_out = Vec::new();
 
         for step in 0..self.config.num_loops {
+            let block = step % self.blocks.len();
             self.step_inputs[step].clear();
             self.step_inputs[step].extend_from_slice(&cur);
 
             self.dw_outs[step].resize(len_c, 0.0);
-            self.dw_conv.forward(&self.step_inputs[step], t_len, &mut self.dw_outs[step]);
+            self.blocks[block].dw_conv.forward(
+                &self.step_inputs[step],
+                t_len,
+                &mut self.dw_outs[step],
+            );
 
             self.mix_outs[step].resize(len_c, 0.0);
             if self.config.arch.has_rglru() {
@@ -614,16 +664,24 @@ impl StudentAcousticModel {
             }
 
             self.norm_outs[step].resize(len_c, 0.0);
-            self.norm.forward(&self.mix_outs[step], t_len, &mut self.norm_outs[step]);
+            self.blocks[block].norm.forward(&self.mix_outs[step], t_len, &mut self.norm_outs[step]);
 
             self.exp_outs[step].resize(len_h, 0.0);
-            self.pw_expand.forward(&self.norm_outs[step], t_len, &mut self.exp_outs[step]);
+            self.blocks[block].pw_expand.forward(
+                &self.norm_outs[step],
+                t_len,
+                &mut self.exp_outs[step],
+            );
 
             self.act_outs[step].resize(len_h, 0.0);
             Silu::forward(&self.exp_outs[step], &mut self.act_outs[step]);
 
             self.proj_outs[step].resize(len_c, 0.0);
-            self.pw_project.forward(&self.act_outs[step], t_len, &mut self.proj_outs[step]);
+            self.blocks[block].pw_project.forward(
+                &self.act_outs[step],
+                t_len,
+                &mut self.proj_outs[step],
+            );
 
             self.films[step].forward(&self.proj_outs[step], t_len, &mut film_out);
             for i in 0..len_c {
@@ -666,11 +724,27 @@ impl StudentAcousticModel {
         let mut rev_gx = Vec::new();
 
         for step in (0..self.config.num_loops).rev() {
+            let block = step % self.blocks.len();
             self.films[step].backward(&self.proj_outs[step], &grad_h, t_len, &mut grad_proj);
-            self.pw_project.backward(&self.act_outs[step], &grad_proj, t_len, &mut grad_act);
+            self.blocks[block].pw_project.backward(
+                &self.act_outs[step],
+                &grad_proj,
+                t_len,
+                &mut grad_act,
+            );
             Silu::backward(&self.exp_outs[step], &grad_act, &mut grad_exp);
-            self.pw_expand.backward(&self.norm_outs[step], &grad_exp, t_len, &mut grad_norm);
-            self.norm.backward(&self.mix_outs[step], &grad_norm, t_len, &mut grad_mix);
+            self.blocks[block].pw_expand.backward(
+                &self.norm_outs[step],
+                &grad_exp,
+                t_len,
+                &mut grad_norm,
+            );
+            self.blocks[block].norm.backward(
+                &self.mix_outs[step],
+                &grad_norm,
+                t_len,
+                &mut grad_mix,
+            );
 
             if self.config.arch.has_rglru() {
                 if self.step_is_reversed(step) {
@@ -694,7 +768,12 @@ impl StudentAcousticModel {
                 grad_dw.copy_from_slice(&grad_mix);
             }
 
-            self.dw_conv.backward(&self.step_inputs[step], &grad_dw, t_len, &mut grad_branch);
+            self.blocks[block].dw_conv.backward(
+                &self.step_inputs[step],
+                &grad_dw,
+                t_len,
+                &mut grad_branch,
+            );
             for i in 0..len_c {
                 grad_h[i] += grad_branch[i];
             }
@@ -718,7 +797,7 @@ impl StudentAcousticModel {
 }
 
 #[inline]
-fn reverse_seq(src: &[f32], seq_len: usize, channels: usize, dst: &mut Vec<f32>) {
+pub(crate) fn reverse_seq(src: &[f32], seq_len: usize, channels: usize, dst: &mut Vec<f32>) {
     dst.resize(seq_len * channels, 0.0);
     for t in 0..seq_len {
         let rev_t = seq_len - 1 - t;
@@ -845,8 +924,8 @@ pub fn evaluate_model(
         model.forward(sample, &mut pred);
         total_infer_s += t0.elapsed().as_secs_f64();
 
-        let (loss, _) =
-            acoustic_regression_loss(&pred, &sample.target_135, sample.num_frames, loss_weights);
+        let target = sample.target();
+        let (loss, _) = acoustic_loss(&pred, &target, sample.num_frames, loss_weights);
 
         let mut c_lsd = 0.0f64;
         let mut n_lsd = 0.0f64;
@@ -856,7 +935,7 @@ pub fn evaluate_model(
 
         for f in 0..sample.num_frames {
             let p = &pred[f * ACOUSTIC_DIM..(f + 1) * ACOUSTIC_DIM];
-            let t = &sample.target_135[f * ACOUSTIC_DIM..(f + 1) * ACOUSTIC_DIM];
+            let t = &target[f * ACOUSTIC_DIM..(f + 1) * ACOUSTIC_DIM];
             c_lsd +=
                 cepstral_lsd_db(&p[..CAUSAL_CEP_END], &t[..CAUSAL_CEP_END], &causal_lifter) as f64;
             n_lsd += cepstral_lsd_db(
@@ -925,9 +1004,9 @@ impl Default for TrainConfig {
         Self {
             epochs: 120,
             batch_size: 8,
-            lr_max: 8e-3,
-            lr_min: 3e-4,
-            weight_decay: 1e-4,
+            lr_max: 4e-3,
+            lr_min: 4e-5,
+            weight_decay: 0.0,
             grad_clip: 2.0,
             num_threads: default_num_threads(),
         }
@@ -967,9 +1046,9 @@ pub fn run_ablation_experiment(
         let mut total_f = 0usize;
         for s in train_samples {
             for f in 0..s.num_frames {
-                let row = &s.target_135[f * ACOUSTIC_DIM..(f + 1) * ACOUSTIC_DIM];
+                let row = &s.target_f16[f * ACOUSTIC_DIM..(f + 1) * ACOUSTIC_DIM];
                 for (d, &v) in row.iter().enumerate() {
-                    mean[d] += v as f64;
+                    mean[d] += f16_to_f32(v) as f64;
                 }
             }
             total_f += s.num_frames;
@@ -992,13 +1071,14 @@ pub fn run_ablation_experiment(
 
     let sched = CosineLr::new(train_cfg.lr_max, train_cfg.lr_min, warmup_steps, total_steps);
     let mut opt = AdamW::new(num_params, train_cfg.lr_max, train_cfg.weight_decay);
+    opt.beta2 = 0.99;
     let mut params = vec![0.0f32; num_params];
     model.copy_params_to(&mut params);
 
     let mut order: Vec<usize> = (0..train_samples.len()).collect();
     let mut shuffle_state = model_cfg.seed.wrapping_add(0xCAFE_BABE_1234_5678);
     let mut step_idx = 0usize;
-    let mut last_train_loss = 0.0f32;
+    let mut running = 0.0f32;
 
     let t_start = Instant::now();
     for _epoch in 0..train_cfg.epochs {
@@ -1015,6 +1095,7 @@ pub fn run_ablation_experiment(
             for &idx in chunk {
                 batch.push(&train_samples[idx]);
             }
+            let batch = balance(batch, train_cfg.num_threads, |s| s.num_frames);
 
             let params_ref = &params;
             let mut res = accumulate_sample_gradients(
@@ -1031,12 +1112,8 @@ pub fn run_ablation_experiment(
                     worker_model.zero_grad();
                     let mut pred = vec![0.0f32; sample.num_frames * ACOUSTIC_DIM];
                     worker_model.forward(sample, &mut pred);
-                    let (loss, grad_out) = acoustic_regression_loss(
-                        &pred,
-                        &sample.target_135,
-                        sample.num_frames,
-                        loss_weights,
-                    );
+                    let (loss, grad_out) =
+                        acoustic_loss(&pred, &sample.target(), sample.num_frames, loss_weights);
                     worker_model.backward(sample, &grad_out);
                     worker_model.accumulate_grads_into(local_grads);
                     loss
@@ -1046,8 +1123,14 @@ pub fn run_ablation_experiment(
             clip_grad_norm(&mut [&mut res.grads[..]], train_cfg.grad_clip);
             opt.lr = sched.lr_at(step_idx);
             opt.step(&mut params, &res.grads);
-            last_train_loss = res.loss;
             step_idx += 1;
+            running += (res.loss - running) / step_idx.min(500) as f32;
+            if step_idx.is_multiple_of(500) {
+                println!(
+                    "{label} | step {step_idx}/{total_steps} | loss={running:.4} | {:.0}s",
+                    t_start.elapsed().as_secs_f64()
+                );
+            }
         }
     }
     let train_seconds = t_start.elapsed().as_secs_f64();
@@ -1060,7 +1143,7 @@ pub fn run_ablation_experiment(
         config: model_cfg,
         size,
         initial_eval: init_eval.overall,
-        final_train_loss: last_train_loss,
+        final_train_loss: running,
         final_eval,
         infer_rtf_1thread,
         train_seconds,
@@ -1097,7 +1180,7 @@ mod tests {
             token_ids,
             stress_ids,
             pos_feats,
-            target_135,
+            target_f16: target_135.iter().map(|&v| f32_to_f16(v)).collect(),
         }
     }
 
@@ -1139,6 +1222,7 @@ mod tests {
             hidden_dim: 6,
             kernel_size: 3,
             num_loops: 2,
+            num_blocks: 2,
             seed: 42,
         };
         let sample = make_dummy_sample(99, 5);
@@ -1149,14 +1233,13 @@ mod tests {
         model.zero_grad();
         let mut pred = vec![0.0f32; sample.num_frames * ACOUSTIC_DIM];
         model.forward(&sample, &mut pred);
-        let (_, grad_out) =
-            acoustic_regression_loss(&pred, &sample.target_135, sample.num_frames, &weights);
+        let (_, grad_out) = acoustic_loss(&pred, &sample.target(), sample.num_frames, &weights);
         model.backward(&sample, &grad_out);
 
         let eval_loss = |m: &mut StudentAcousticModel| -> f32 {
             let mut p = vec![0.0f32; sample.num_frames * ACOUSTIC_DIM];
             m.forward(&sample, &mut p);
-            acoustic_regression_loss(&p, &sample.target_135, sample.num_frames, &weights).0
+            acoustic_loss(&p, &sample.target(), sample.num_frames, &weights).0
         };
 
         // Check continuous (non-quantized) parameters: rglrus[0], rglrus[1] (reversed!), dw_conv, head, tok_emb
@@ -1188,13 +1271,13 @@ mod tests {
         }
 
         // 2. Depthwise conv weight
-        for i in 0..model.dw_conv.weight.len() {
+        for i in 0..model.blocks[1].dw_conv.weight.len() {
             let mut mp = model.clone();
             let mut mm = model.clone();
-            mp.dw_conv.weight[i] += eps;
-            mm.dw_conv.weight[i] -= eps;
+            mp.blocks[1].dw_conv.weight[i] += eps;
+            mm.blocks[1].dw_conv.weight[i] -= eps;
             let num = (eval_loss(&mut mp) - eval_loss(&mut mm)) / (2.0 * eps);
-            let ana = model.dw_conv.grad_weight[i];
+            let ana = model.blocks[1].dw_conv.grad_weight[i];
             assert!((ana - num).abs() < 2e-3, "dw_conv.weight[{i}]: analytic={ana}, numeric={num}");
         }
 
@@ -1241,6 +1324,7 @@ mod tests {
                 hidden_dim: 16,
                 kernel_size: 3,
                 num_loops: 2,
+                num_blocks: 2,
                 seed: 7,
             };
             let (model, res) =

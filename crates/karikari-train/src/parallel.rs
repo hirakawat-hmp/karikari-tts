@@ -96,6 +96,19 @@ where
     }
 }
 
+/// Orders a batch so that the equal contiguous shards of [`accumulate_gradients`] hold about the same
+/// amount of work: the longest samples are dealt out to the shards back and forth.
+pub fn balance<T>(mut batch: Vec<T>, num_threads: usize, size: impl Fn(&T) -> usize) -> Vec<T> {
+    let shards = num_threads.clamp(1, batch.len().max(1));
+    batch.sort_by_key(|s| std::cmp::Reverse(size(s)));
+    let mut dealt: Vec<Vec<T>> = (0..shards).map(|_| Vec::new()).collect();
+    for (i, sample) in batch.into_iter().enumerate() {
+        let at = i % (2 * shards);
+        dealt[at.min(2 * shards - 1 - at)].push(sample);
+    }
+    dealt.into_iter().flatten().collect()
+}
+
 /// Convenience wrapper for stateful per-worker models/scratch buffers (e.g. cloned
 /// `LoopedConvNeXtBlock` or `RgLru`), calling `init_worker()` once per thread and
 /// `step_sample(&mut state, sample, &mut local_grads) -> f32` for each sample in its shard.

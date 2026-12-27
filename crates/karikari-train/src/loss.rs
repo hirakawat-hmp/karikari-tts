@@ -17,48 +17,126 @@ pub const NOISE_CEP_END: usize = 130;
 pub const NOISE_GAINS_END: usize = 134;
 pub const LOG_F0_INDEX: usize = 134;
 
-/// Per-component weights and Smooth-L1 threshold for 135-dim acoustic regression.
+/// Weights of the parts of [`acoustic_loss`].
 #[derive(Debug, Clone, Copy)]
 pub struct AcousticLossWeights {
-    pub causal_cep: f32,
-    pub anti_cep: f32,
-    pub harm_gains: f32,
-    pub noise_cep: f32,
-    pub noise_gains: f32,
+    /// Of the harmonic branch's log-spectral distance, in nepers.
+    pub harmonic: f32,
+    /// Of the noise branch's log-spectral distance, in nepers.
+    pub noise: f32,
+    /// Of the absolute error of log F0.
     pub log_f0: f32,
-    /// Smooth-L1 transition threshold `beta`.
-    /// - `beta > 0.0`: Smooth-L1 (`0.5 * d^2 / beta` for `|d| < beta`, `|d| - 0.5 * beta` otherwise).
-    /// - `beta <= 0.0`: pure MSE (`0.5 * d^2`).
-    pub smooth_l1_beta: f32,
 }
 
 impl Default for AcousticLossWeights {
     fn default() -> Self {
-        Self {
-            causal_cep: 1.0,
-            anti_cep: 0.5,
-            harm_gains: 2.0,
-            noise_cep: 0.5,
-            noise_gains: 1.5,
-            log_f0: 5.0,
-            smooth_l1_beta: 0.5,
-        }
+        Self { harmonic: 1.0, noise: 1.0, log_f0: 5.0 }
     }
 }
 
-impl AcousticLossWeights {
-    #[inline]
-    pub fn weight_for_dim(&self, dim: usize) -> f32 {
-        match dim {
-            0..CAUSAL_CEP_END => self.causal_cep,
-            CAUSAL_CEP_END..ANTI_CEP_END => self.anti_cep,
-            ANTI_CEP_END..HARM_GAINS_END => self.harm_gains,
-            HARM_GAINS_END..NOISE_CEP_END => self.noise_cep,
-            NOISE_CEP_END..NOISE_GAINS_END => self.noise_gains,
-            LOG_F0_INDEX => self.log_f0,
-            _ => panic!("acoustic dim {dim} out of range (expected < {ACOUSTIC_DIM})"),
+/// Keeps the square roots smooth at zero.
+const SQRT_EPS: f32 = 1e-6;
+
+/// What the vocoder multiplies cepstral coefficient `k` by.
+#[inline]
+pub fn lifter(k: usize) -> f32 {
+    if k == 0 { 2.0 } else { 1.0 / (1.0 + k as f32 / 4.0) }
+}
+
+/// The distance between two frames as they are heard, and its gradient with respect to `pred`.
+///
+/// Comparing the 134 raw coefficients one by one spends most of the loss on high quefrencies that the
+/// vocoder's lifter shrinks until they hardly matter, and too little on the level and the broad shape.
+/// So the error is taken after the lifter. By Parseval, its norm is the RMS difference of the log spectra:
+/// `log|H|` has the sum of causal and anticausal coefficients, the phase of `H` their difference.
+fn frame_loss(pred: &[f32], target: &[f32], w: &AcousticLossWeights, grad: &mut [f32]) -> f32 {
+    let d = |i: usize| pred[i] - target[i];
+    let mut total = 0.0f32;
+
+    // Harmonic: level per sub-frame, then the even (magnitude) and odd (phase) parts.
+    let steps = HARM_GAINS_END - ANTI_CEP_END;
+    let inv_steps = 1.0 / steps as f32;
+    let mut sum = 0.0f32;
+    for i in ANTI_CEP_END..HARM_GAINS_END {
+        let level = d(0) * lifter(0) + d(i);
+        sum += inv_steps * level * level;
+        grad[0] += inv_steps * level * lifter(0);
+        grad[i] += inv_steps * level;
+    }
+    for k in 1..CAUSAL_CEP_END {
+        let l = lifter(k);
+        let causal = d(k) * l;
+        let anti_at = CAUSAL_CEP_END + k - 1;
+        let anti = if anti_at < ANTI_CEP_END { d(anti_at) * l } else { 0.0 };
+        // 0.5 * ((causal + anti)^2 + (causal - anti)^2)
+        sum += causal * causal + anti * anti;
+        grad[k] += 2.0 * causal * l;
+        if anti_at < ANTI_CEP_END {
+            grad[anti_at] += 2.0 * anti * l;
         }
     }
+    let norm = (sum + SQRT_EPS).sqrt();
+    total += w.harmonic * norm;
+    for g in &mut grad[ANTI_CEP_END..HARM_GAINS_END] {
+        *g *= 2.0;
+    }
+    grad[0] *= 2.0;
+    for g in &mut grad[..HARM_GAINS_END] {
+        *g *= 0.5 * w.harmonic / norm;
+    }
+
+    // Noise: its phase is not heard, so the magnitude alone.
+    let steps = NOISE_GAINS_END - NOISE_CEP_END;
+    let inv_steps = 1.0 / steps as f32;
+    let base = HARM_GAINS_END;
+    let mut sum = 0.0f32;
+    for i in NOISE_CEP_END..NOISE_GAINS_END {
+        let level = d(base) * lifter(0) + d(i);
+        sum += inv_steps * level * level;
+        grad[base] += inv_steps * level * lifter(0);
+        grad[i] += inv_steps * level;
+    }
+    for k in 1..NOISE_CEP_END - base {
+        let v = d(base + k) * lifter(k);
+        sum += 0.5 * v * v;
+        grad[base + k] += 0.5 * v * lifter(k);
+    }
+    let norm = (sum + SQRT_EPS).sqrt();
+    total += w.noise * norm;
+    for g in &mut grad[base..NOISE_GAINS_END] {
+        *g *= w.noise / norm;
+    }
+
+    let f0 = d(LOG_F0_INDEX);
+    let norm = (f0 * f0 + SQRT_EPS).sqrt();
+    total += w.log_f0 * norm;
+    grad[LOG_F0_INDEX] = w.log_f0 * f0 / norm;
+    total
+}
+
+/// The mean of [`frame_loss`] over `[frames, 135]`, and its gradient.
+#[optimize(speed)]
+pub fn acoustic_loss(
+    pred: &[f32],
+    target: &[f32],
+    frames: usize,
+    weights: &AcousticLossWeights,
+) -> (f32, Vec<f32>) {
+    let total = frames * ACOUSTIC_DIM;
+    assert_eq!(pred.len(), total);
+    assert_eq!(target.len(), total);
+    let mut grad = vec![0.0f32; total];
+    if frames == 0 {
+        return (0.0, grad);
+    }
+    let inverse = 1.0 / frames as f32;
+    let mut sum = 0.0f64;
+    let rows = pred.as_chunks::<ACOUSTIC_DIM>().0.iter().zip(target.as_chunks::<ACOUSTIC_DIM>().0);
+    for ((p, t), g) in rows.zip(grad.as_chunks_mut::<ACOUSTIC_DIM>().0) {
+        sum += frame_loss(p, t, weights, g) as f64;
+        g.iter_mut().for_each(|g| *g *= inverse);
+    }
+    ((sum * inverse as f64) as f32, grad)
 }
 
 #[inline]
@@ -73,46 +151,6 @@ fn element_loss_and_grad(diff: f32, beta: f32) -> (f32, f32) {
     } else {
         (0.5 * diff * diff, diff)
     }
-}
-
-/// Computes weighted Smooth-L1 / MSE regression loss and gradient over `[frames, 135]`.
-///
-/// Loss is mean-reduced over `frames * ACOUSTIC_DIM`.
-#[optimize(speed)]
-pub fn acoustic_regression_loss(
-    pred: &[f32],
-    target: &[f32],
-    frames: usize,
-    weights: &AcousticLossWeights,
-) -> (f32, Vec<f32>) {
-    let total = frames * ACOUSTIC_DIM;
-    assert_eq!(pred.len(), total);
-    assert_eq!(target.len(), total);
-    if frames == 0 {
-        return (0.0, Vec::new());
-    }
-
-    let mut dim_weights = [0.0f32; ACOUSTIC_DIM];
-    for (d, w) in dim_weights.iter_mut().enumerate() {
-        *w = weights.weight_for_dim(d);
-    }
-
-    let inv_n = 1.0 / (total as f32);
-    let beta = weights.smooth_l1_beta;
-    let mut grad = vec![0.0f32; total];
-    let mut loss_sum = 0.0f64;
-
-    for f in 0..frames {
-        let base = f * ACOUSTIC_DIM;
-        for (d, &w) in dim_weights.iter().enumerate() {
-            let idx = base + d;
-            let (l, dl) = element_loss_and_grad(pred[idx] - target[idx], beta);
-            loss_sum += (w * l) as f64;
-            grad[idx] = w * dl * inv_n;
-        }
-    }
-
-    ((loss_sum * inv_n as f64) as f32, grad)
 }
 
 /// Computes mean-reduced Smooth-L1 / MSE duration regression loss and gradient w.r.t. `pred`.
@@ -155,38 +193,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn acoustic_regression_loss_smooth_l1_and_mse_match_finite_differences() {
-        let frames = 3;
+    fn acoustic_loss_gradient_matches_finite_differences_in_every_dimension() {
+        let frames = 2;
         let total = frames * ACOUSTIC_DIM;
         let pred: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.19).sin() * 1.2).collect();
         let target: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.11).cos() * 0.8).collect();
-
-        for &beta in &[0.5f32, 0.0f32] {
-            let weights =
-                AcousticLossWeights { smooth_l1_beta: beta, ..AcousticLossWeights::default() };
-            let (_loss, grad) = acoustic_regression_loss(&pred, &target, frames, &weights);
-
-            let eps = 1e-3f32;
-            // Sample indices across all 6 sub-bands (causal, anti, harm, noise cep, noise gains, log_f0).
-            let probe_dims = [0, 40, 79, 80, 95, 96, 97, 98, 129, 130, 133, 134];
-            for f in 0..frames {
-                for &d in &probe_dims {
-                    let idx = f * ACOUSTIC_DIM + d;
-                    let mut pp = pred.clone();
-                    let mut pm = pred.clone();
-                    pp[idx] += eps;
-                    pm[idx] -= eps;
-                    let (lp, _) = acoustic_regression_loss(&pp, &target, frames, &weights);
-                    let (lm, _) = acoustic_regression_loss(&pm, &target, frames, &weights);
-                    let num = (lp - lm) / (2.0 * eps);
-                    assert!(
-                        (grad[idx] - num).abs() < 5e-4,
-                        "beta={beta}, frame={f}, dim={d}: analytic={}, numeric={num}",
-                        grad[idx]
-                    );
-                }
-            }
+        let weights = AcousticLossWeights { harmonic: 0.7, noise: 1.3, log_f0: 5.0 };
+        let (_, grad) = acoustic_loss(&pred, &target, frames, &weights);
+        let eps = 1e-2f32;
+        for i in 0..total {
+            let at = |delta: f32| {
+                let mut p = pred.clone();
+                p[i] += delta;
+                acoustic_loss(&p, &target, frames, &weights).0
+            };
+            let num = (at(eps) - at(-eps)) / (2.0 * eps);
+            assert!((grad[i] - num).abs() < 1e-3, "dim {i}: analytic={}, numeric={num}", grad[i]);
         }
+    }
+
+    #[test]
+    fn an_error_the_lifter_shrinks_costs_less() {
+        let target = vec![0.0f32; ACOUSTIC_DIM];
+        let cost = |i: usize| {
+            let mut pred = target.clone();
+            pred[i] = 1.0;
+            acoustic_loss(&pred, &target, 1, &AcousticLossWeights::default()).0
+        };
+        assert!(cost(0) > 2.0 * cost(1) && cost(1) > 10.0 * cost(70));
     }
 
     #[test]

@@ -11,10 +11,11 @@ use karikari_core::g2p::{
 use karikari_core::quant::f32_to_f16;
 use karikari_engine::duration::ARCH_DURATION_RGLRU_BIT158;
 
+use crate::ablation::reverse_seq;
 use crate::conv::{DepthwiseConv1d, Film, Silu};
 use crate::layers::{BitLinear, Embedding, Linear, RmsNorm};
 use crate::optim::AdamW;
-use crate::parallel::{accumulate_sample_gradients, default_num_threads};
+use crate::parallel::{accumulate_sample_gradients, balance, default_num_threads};
 use crate::rglru::RgLru;
 use crate::safetensors::TeacherCacheRecord;
 use crate::schedule::{CosineLr, clip_grad_norm};
@@ -25,12 +26,22 @@ pub struct DurationTrainConfig {
     pub hidden_dim: usize,
     pub kernel_size: usize,
     pub num_loops: usize,
+    /// Whether every second loop's `RgLru` runs from the last token to the first, so that a phone
+    /// can be lengthened before a pause or the end of the sentence.
+    pub bidirectional: bool,
     pub seed: u64,
 }
 
 impl Default for DurationTrainConfig {
     fn default() -> Self {
-        Self { channels: 32, hidden_dim: 64, kernel_size: 5, num_loops: 2, seed: 42 }
+        Self {
+            channels: 64,
+            hidden_dim: 192,
+            kernel_size: 5,
+            num_loops: 4,
+            bidirectional: true,
+            seed: 42,
+        }
     }
 }
 
@@ -359,6 +370,7 @@ impl StudentDurationModel {
         }
 
         let mut film_out = vec![0.0f32; len_c];
+        let (mut rev_in, mut rev_out) = (Vec::new(), Vec::new());
         for step in 0..self.config.num_loops {
             self.step_inputs[step].clear();
             self.step_inputs[step].extend_from_slice(&cur);
@@ -367,7 +379,14 @@ impl StudentDurationModel {
             self.dw_conv.forward(&self.step_inputs[step], n, &mut self.dw_outs[step]);
 
             self.rglru_outs[step].resize(len_c, 0.0);
-            self.rglrus[step].forward(&self.dw_outs[step], n, &mut self.rglru_outs[step]);
+            if self.config.bidirectional && step % 2 == 1 {
+                reverse_seq(&self.dw_outs[step], n, c, &mut rev_in);
+                rev_out.resize(len_c, 0.0);
+                self.rglrus[step].forward(&rev_in, n, &mut rev_out);
+                reverse_seq(&rev_out, n, c, &mut self.rglru_outs[step]);
+            } else {
+                self.rglrus[step].forward(&self.dw_outs[step], n, &mut self.rglru_outs[step]);
+            }
 
             self.mix_outs[step].resize(len_c, 0.0);
             for i in 0..len_c {
@@ -420,6 +439,7 @@ impl StudentDurationModel {
         let mut grad_mix = vec![0.0f32; len_c];
         let mut grad_dw = vec![0.0f32; len_c];
         let mut grad_step_in = vec![0.0f32; len_c];
+        let [mut rev_in, mut rev_grad, mut rev_grad_in] = [const { Vec::new() }; 3];
 
         for step in (0..self.config.num_loops).rev() {
             self.films[step].backward(&self.proj_outs[step], &grad_cur, n, &mut grad_proj);
@@ -428,7 +448,15 @@ impl StudentDurationModel {
             self.pw_expand.backward(&self.norm_outs[step], &grad_exp, n, &mut grad_norm);
             self.norm.backward(&self.mix_outs[step], &grad_norm, n, &mut grad_mix);
 
-            self.rglrus[step].backward(&self.dw_outs[step], &grad_mix, n, &mut grad_dw);
+            if self.config.bidirectional && step % 2 == 1 {
+                reverse_seq(&self.dw_outs[step], n, c, &mut rev_in);
+                reverse_seq(&grad_mix, n, c, &mut rev_grad);
+                rev_grad_in.resize(len_c, 0.0);
+                self.rglrus[step].backward(&rev_in, &rev_grad, n, &mut rev_grad_in);
+                reverse_seq(&rev_grad_in, n, c, &mut grad_dw);
+            } else {
+                self.rglrus[step].backward(&self.dw_outs[step], &grad_mix, n, &mut grad_dw);
+            }
             for i in 0..len_c {
                 grad_dw[i] += grad_mix[i];
             }
@@ -463,7 +491,7 @@ impl StudentDurationModel {
         out.extend_from_slice(&(self.config.kernel_size as u16).to_le_bytes());
         out.extend_from_slice(&(self.config.num_loops as u16).to_le_bytes());
         out.extend_from_slice(&2u16.to_le_bytes());
-        out.extend_from_slice(&[0u8; 6]);
+        out.extend_from_slice(&[self.config.bidirectional as u8, 0, 0, 0, 0, 0]);
 
         let (exp_packed, exp_scale) = self.pw_expand.export_ternary5();
         out.extend_from_slice(&exp_packed);
@@ -611,6 +639,7 @@ pub fn train_duration_model(
         for chunk in indices.chunks(batch_size.max(1)) {
             let batch_refs: Vec<&DurationSample> =
                 chunk.iter().map(|&idx| &train_samples[idx]).collect();
+            let batch_refs = balance(batch_refs, threads, |s| s.token_ids.len());
             let mut res = accumulate_sample_gradients(
                 &batch_refs,
                 n_params,
@@ -686,6 +715,7 @@ mod tests {
             hidden_dim: 12,
             kernel_size: 3,
             num_loops: 2,
+            bidirectional: true,
             seed: 7,
         };
         let sample = DurationSample {
