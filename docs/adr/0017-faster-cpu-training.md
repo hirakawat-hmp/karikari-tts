@@ -45,12 +45,12 @@
 
 | 方式 | 回数 | 損失 | Causal LSD | Noise LSD | F0 RMSE |
 |---|---:|---:|---:|---:|---:|
-| 前の版 | 2 | 1.772 (1.754〜1.791) | 6.24 dB | 3.03 dB | 131 cents (127〜135) |
+| 前の版 | 3 | 1.769 (1.754〜1.791) | 6.22 dB | 3.08 dB | 130 cents (127〜135) |
 | `signs` | 3 | 1.776 (1.756〜1.798) | 6.26 dB | 3.01 dB | 131 cents (126〜134) |
 | `tiles` | 3 | 1.762 (1.743〜1.773) | 6.12 dB | 3.01 dB | 128 cents (126〜133) |
 
 - **コマンド**: `train-kkts --epochs 10 --dur-epochs 1 --batch 16 --threads 4 --arch causal --blocks 1 --dilation-cycle 3 --encoder-hidden 256 --seed N`（N は 42、1、2）
-- **マシン**: 前の版（`b5b7eca`、種 42 と 1）と `signs` は `ubuntu-latest`、`tiles` は 4 スレッドの Intel Xeon 2.1 GHz（AMX あり）。
+- **マシン**: 前の版（`b5b7eca`）と `signs` は `ubuntu-latest`、`tiles` は 4 スレッドの Intel Xeon 2.1 GHz（AMX あり）。
 - **判断**: 差は種による差の範囲に収まり、どちらの方式でも結果が悪くなった様子はない。
 - **時間**: 音響モデルの学習は、同じ Xeon 6975P-C で前の版が 87 分、`signs` が 59〜60 分。同じ EPYC 9V74 では 114 分と 74 分。`tiles` は上の Xeon で 29〜31 分。
 
