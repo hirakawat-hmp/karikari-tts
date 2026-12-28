@@ -4,7 +4,7 @@ GitHub の Actions で [Train](../../.github/workflows/train.yml) を手動で�
 
 | 入力 | 内容 |
 |---|---|
-| `dataset` | 教師データのリリース。`dataset-v1` など |
+| `dataset` | 教師データのリリース。既定は `dataset-v2` |
 | `options` | モデルの形など、`train-kkts` にそのまま渡す引数。既定は v0.2.0 の声と同じ形 |
 | `epochs` | データを何周するか |
 | `minutes` | 1つのジョブが、次のジョブに引き継ぐまでの分数。ふだんは変えない |

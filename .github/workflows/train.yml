@@ -8,7 +8,7 @@ on:
       dataset:
         description: The release of the data to learn from
         type: string
-        default: dataset-v1
+        default: dataset-v2
       options:
         description: The shape of the model and other options of `karikari train-kkts`
         type: string
